@@ -78,6 +78,8 @@ def load_radar_config() -> dict:
         "symbols": list(DEFAULT_SYMBOLS),
         "ntfy_topic": "YOUR_PRIVATE_NTFY_TOPIC",
         "ntfy_server": "https://ntfy.sh",
+        "telegram_bot_token": "",
+        "telegram_chat_id": "",
         "boom_rsi_min": 67.0,
         "crash_rsi_max": 33.0,
         "boom_min_spike_pts": 5.0,
@@ -103,6 +105,14 @@ def load_radar_config() -> dict:
             with open(cfg_path, "r", encoding="utf-8") as f:
                 full = json.load(f)
             defaults.update(full.get("spike_radar", {}))
+            tg_alerts = full.get("alerts", {}).get("telegram", {})
+            if tg_alerts.get("enabled"):
+                tok = str(tg_alerts.get("bot_token", "")).strip()
+                cid = str(tg_alerts.get("chat_id", "")).strip()
+                if tok and "YOUR_" not in tok and not defaults.get("telegram_bot_token"):
+                    defaults["telegram_bot_token"] = tok
+                if cid and "YOUR_" not in cid and not defaults.get("telegram_chat_id"):
+                    defaults["telegram_chat_id"] = cid
         except Exception as e:
             log.warning(f"Could not read config.json ({e}); using defaults.")
 
@@ -121,6 +131,10 @@ def load_radar_config() -> dict:
         defaults["ntfy_topic"] = os.environ["NTFY_TOPIC"].strip()
     if os.environ.get("NTFY_SERVER"):
         defaults["ntfy_server"] = os.environ["NTFY_SERVER"].strip().rstrip("/")
+    if os.environ.get("TELEGRAM_BOT_TOKEN"):
+        defaults["telegram_bot_token"] = os.environ["TELEGRAM_BOT_TOKEN"].strip().strip('"').strip("'")
+    if os.environ.get("TELEGRAM_CHAT_ID"):
+        defaults["telegram_chat_id"] = os.environ["TELEGRAM_CHAT_ID"].strip().strip('"').strip("'")
     if os.environ.get("BB_PERIOD"):
         defaults["bb_period"] = int(os.environ["BB_PERIOD"])
     if os.environ.get("BB_STD"):
@@ -210,6 +224,8 @@ class AlertDispatcher:
     def __init__(self, cfg: dict):
         self.ntfy_server = cfg["ntfy_server"].rstrip("/")
         self.ntfy_topic = sanitize_ntfy_topic(cfg["ntfy_topic"])
+        self.telegram_token = str(cfg.get("telegram_bot_token", "") or "").strip()
+        self.telegram_chat_id = str(cfg.get("telegram_chat_id", "") or "").strip()
         self.laptop_sound = bool(cfg.get("laptop_sound", True)) and platform.system() == "Windows"
         self.laptop_popup = bool(cfg.get("laptop_popup", True)) and platform.system() == "Windows"
         self.ntfy_ok_count = 0
@@ -217,17 +233,109 @@ class AlertDispatcher:
         self.last_ntfy_status: Optional[int] = None
         self.last_ntfy_error: Optional[str] = None
         self.last_ntfy_at: Optional[str] = None
+        self.telegram_ok_count = 0
+        self.telegram_fail_count = 0
+        self.last_telegram_status: Optional[int] = None
+        self.last_telegram_error: Optional[str] = None
+        self.last_telegram_at: Optional[str] = None
+        self._ntfy_quota_blocked = False
 
     def send(self, title: str, message: str, priority: str = "high", tags: str = "chart_with_upwards_trend", is_boom: bool = True):
         log.info(f"[ALERT] {title} :: {message}")
         # Run network + Windows UI calls in background threads so WebSocket never stalls
-        threading.Thread(
-            target=self._send_ntfy, args=(title, message, priority, tags), daemon=True
-        ).start()
+        if self.telegram_token:
+            threading.Thread(
+                target=self._send_telegram, args=(title, message, is_boom), daemon=True
+            ).start()
+        if self.ntfy_topic and self.ntfy_topic != "YOUR_PRIVATE_NTFY_TOPIC" and not (self.telegram_token and self._ntfy_quota_blocked):
+            threading.Thread(
+                target=self._send_ntfy, args=(title, message, priority, tags), daemon=True
+            ).start()
         if self.laptop_sound:
             threading.Thread(target=self._play_sound, args=(is_boom,), daemon=True).start()
         if self.laptop_popup:
             threading.Thread(target=self._show_windows_popup, args=(title, message), daemon=True).start()
+
+    def _auto_detect_telegram_chat_id(self) -> Optional[str]:
+        """If user pasted TELEGRAM_BOT_TOKEN and sent /start to their bot without setting chat_id, detect it once."""
+        if self.telegram_chat_id or not self.telegram_token:
+            return self.telegram_chat_id or None
+        try:
+            url = f"https://api.telegram.org/bot{self.telegram_token}/getUpdates"
+            resp = requests.get(url, timeout=8)
+            if resp.status_code == 200:
+                updates = resp.json().get("result", [])
+                for upd in reversed(updates):
+                    msg = upd.get("message") or upd.get("edited_message") or upd.get("channel_post") or {}
+                    chat = msg.get("chat") or {}
+                    cid = chat.get("id")
+                    if cid is not None:
+                        self.telegram_chat_id = str(cid)
+                        log.info(f"[TELEGRAM] Auto-detected chat_id: {self.telegram_chat_id}")
+                        return self.telegram_chat_id
+        except Exception as e:
+            log.debug(f"[TELEGRAM] getUpdates auto-detect failed: {e}")
+        return None
+
+    def _send_telegram(self, title: str, message: str, is_boom: bool = True) -> bool:
+        if not self.telegram_token:
+            return False
+        chat_id = self.telegram_chat_id or self._auto_detect_telegram_chat_id()
+        if not chat_id:
+            self.last_telegram_status = None
+            self.last_telegram_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+            self.last_telegram_error = "Missing TELEGRAM_CHAT_ID (send /start to your bot or set TELEGRAM_CHAT_ID)"
+            self.telegram_fail_count += 1
+            log.warning(f"[TELEGRAM WARN] {self.last_telegram_error}")
+            return False
+
+        # Safe HTML escape for bold header + readable body
+        def _esc(s: str) -> str:
+            return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        prefix = "[UP]" if is_boom else "[DOWN]"
+        if "ONLINE" in title.upper() or "TEST" in title.upper() or "COOLDOWN" in title.upper():
+            prefix = "[OK]"
+        text = f"<b>{prefix} {_esc(title)}</b>\n{_esc(message)}"
+        url = f"https://api.telegram.org/bot{self.telegram_token}/sendMessage"
+
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    url,
+                    json={
+                        "chat_id": chat_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=10,
+                )
+                self.last_telegram_status = resp.status_code
+                self.last_telegram_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+                if resp.status_code == 200 and resp.json().get("ok"):
+                    self.telegram_ok_count += 1
+                    self.last_telegram_error = None
+                    log.info(f"[TELEGRAM PUSH OK] Delivered to chat_id '{mask_topic(chat_id)}'")
+                    return True
+                self.last_telegram_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                log.warning(f"[TELEGRAM PUSH WARN] {self.last_telegram_error}")
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                self.telegram_fail_count += 1
+                return False
+            except Exception as e:
+                self.last_telegram_status = None
+                self.last_telegram_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+                self.last_telegram_error = str(e)[:160]
+                log.error(f"[TELEGRAM PUSH ERROR] {e}")
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                self.telegram_fail_count += 1
+                return False
+        return False
 
     def _send_ntfy(self, title: str, message: str, priority: str, tags: str) -> bool:
         url = f"{self.ntfy_server}/{self.ntfy_topic}"
@@ -250,11 +358,14 @@ class AlertDispatcher:
                 if resp.status_code == 200:
                     self.ntfy_ok_count += 1
                     self.last_ntfy_error = None
+                    self._ntfy_quota_blocked = False
                     log.info(f"[PHONE PUSH OK] Delivered to ntfy topic '{mask_topic(self.ntfy_topic)}'")
                     return True
                 self.last_ntfy_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
                 log.warning(f"[PHONE PUSH WARN] ntfy returned {self.last_ntfy_error}")
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                if resp.status_code == 429:
+                    self._ntfy_quota_blocked = True
+                if resp.status_code in (500, 502, 503, 504) and attempt == 0:
                     time.sleep(2.0)
                     continue
                 self.ntfy_fail_count += 1
@@ -333,6 +444,13 @@ def start_health_server_if_cloud(radar: "SpikeRadar"):
                     "last_ntfy_status": radar.alerts.last_ntfy_status,
                     "last_ntfy_error": radar.alerts.last_ntfy_error,
                     "last_ntfy_at": radar.alerts.last_ntfy_at,
+                    "telegram_token_set": bool(radar.alerts.telegram_token),
+                    "telegram_chat_id_masked": mask_topic(radar.alerts.telegram_chat_id) if radar.alerts.telegram_chat_id else "<NOT SET>",
+                    "telegram_ok_count": radar.alerts.telegram_ok_count,
+                    "telegram_fail_count": radar.alerts.telegram_fail_count,
+                    "last_telegram_status": radar.alerts.last_telegram_status,
+                    "last_telegram_error": radar.alerts.last_telegram_error,
+                    "last_telegram_at": radar.alerts.last_telegram_at,
                     "last_msg_types": radar.recent_msg_types[-10:],
                     "last_raw_sample": radar.last_raw_sample,
                     "candle_counts": {k: len(v) for k, v in radar.candles.items()},
@@ -361,6 +479,8 @@ def start_health_server_if_cloud(radar: "SpikeRadar"):
                 "bb": f"{radar.cfg.get('bb_period', 18)}, {radar.cfg.get('bb_std', 2.0)}",
                 "bc900_mode": "BB_ONLY (no RSI filter)" if not radar.cfg.get("bc900_require_rsi", False) else "BB+RSI",
                 "ntfy_topic_set": bool(topic and topic != "YOUR_PRIVATE_NTFY_TOPIC"),
+                "telegram_ready": bool(radar.alerts.telegram_token),
+                "telegram_ok_count": radar.alerts.telegram_ok_count,
                 "ws_connected": radar.ws_connected,
                 "ws_url": radar.current_ws_url,
                 "last_error": radar.last_error,
@@ -809,19 +929,29 @@ def main():
     cfg = load_radar_config()
     if "--test" in sys.argv:
         dispatcher = AlertDispatcher(cfg)
-        log.info(f"Sending test alert to ntfy topic '{cfg['ntfy_topic']}' + laptop...")
-        ok = dispatcher._send_ntfy(
-            "Spike Radar Test [OK]",
-            "Your Boom/Crash 900 & 1000 Spike Radar is connected! You will get <1s alerts right here.",
-            "high",
-            "bell,white_check_mark",
-        )
+        log.info(f"Sending test alert (Telegram={'ON' if dispatcher.telegram_token else 'OFF'}, ntfy='{mask_topic(dispatcher.ntfy_topic)}')...")
+        ok_tg = False
+        if dispatcher.telegram_token:
+            ok_tg = dispatcher._send_telegram(
+                "Spike Radar Test [OK]",
+                "Your Boom/Crash 900 & 1000 Telegram Spike Radar is connected! You will get <1s alerts right here 24/7.",
+                is_boom=True,
+            )
+        ok_ntfy = False
+        if dispatcher.ntfy_topic and dispatcher.ntfy_topic != "YOUR_PRIVATE_NTFY_TOPIC":
+            ok_ntfy = dispatcher._send_ntfy(
+                "Spike Radar Test [OK]",
+                "Your Boom/Crash 900 & 1000 Spike Radar is connected! You will get <1s alerts right here.",
+                "high",
+                "bell,white_check_mark",
+            )
+        ok = ok_tg or ok_ntfy
         if dispatcher.laptop_sound:
             dispatcher._play_sound(True)
         if dispatcher.laptop_popup:
             dispatcher._show_windows_popup(
                 "Spike Radar Test [OK]",
-                f"Phone push ({cfg['ntfy_topic']}): {'OK' if ok else 'FAILED'} | Ready for Boom & Crash spikes!",
+                f"Telegram: {'OK' if ok_tg else 'OFF/FAIL'} | ntfy: {'OK' if ok_ntfy else 'FAIL'}",
             )
             time.sleep(2)
         sys.exit(0 if ok else 1)
