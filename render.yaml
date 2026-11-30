@@ -12,6 +12,8 @@ services:
         sync: false
       - key: RADAR_TIMEFRAME
         value: M5
+      - key: RADAR_SYMBOLS
+        value: BOOM1000,CRASH1000,BOOM900,CRASH900
       - key: BB_PERIOD
         value: "18"
       - key: BB_STD
@@ -24,5 +26,15 @@ services:
         value: "2.0"
       - key: CRASH_BB_MIN_PIERCE
         value: "1.0"
+      - key: BOOM900_MIN_SPIKE
+        value: "1.5"
+      - key: CRASH900_MIN_SPIKE
+        value: "1.5"
+      - key: BOOM900_BB_MIN_PIERCE
+        value: "0.0"
+      - key: CRASH900_BB_MIN_PIERCE
+        value: "0.0"
+      - key: BC900_REQUIRE_RSI
+        value: "false"
       - key: RADAR_SOURCE
         value: ws

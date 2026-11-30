@@ -1,21 +1,18 @@
 """
-Boom 1000 & Crash 1000 Real-Time Spike Radar (Phone + Laptop, 24/7 Cloud-Ready)
-===============================================================================
+Boom & Crash (900 + 1000) Real-Time Spike Radar (Phone + Laptop, 24/7 Cloud-Ready)
+==================================================================================
 Streams live M5 candles from MetaTrader 5 (locally on Windows) or Deriv's
 public WebSocket API (24/7 on free Linux cloud such as Render.com).
 
 Alert Logic (Matches Phone Chart: M5 + Bollinger Bands 18, 2.0 + RSI 14):
-  1. BOOM 1000 (BOOM1000):
-     - Live upward spike >= boom_min_spike_pts (default 5.0 pts)
-     - Price convincingly pierces Upper Bollinger Band(18, 2.0) by >= 2.0 pts
-     - Live M5 RSI(14) >= 67.0 (exact MT5 SMMA Wilder formula)
-     -> Fires INSTANT Phone (`ntfy`) + Laptop (Beep + Windows Notification) alert (<1s)!
-     -> Sends a "COOLDOWN DONE" follow-up if price drifts cleanly red for 60s with zero follow-up spike.
+  1. BOOM 900 (BOOM900) & CRASH 900 (CRASH900) - Pure Bollinger Cross (NO RSI filter):
+     - BOOM 900: Live upward spike >= 1.5 pts crossing Upper BB(18, 2.0)
+     - CRASH 900: Live downward crash >= 1.5 pts crossing Lower BB(18, 2.0)
+     -> Fires INSTANT Phone (`ntfy`) + Laptop alert (<1s) + 60s Cooldown Done follow-up!
 
-  2. CRASH 1000 (CRASH1000):
-     - Live downward crash >= crash_min_spike_pts (default 2.5 pts)
-     - Price convincingly pierces Lower Bollinger Band(18, 2.0) by >= 1.0 pt
-     - Live M5 RSI(14) <= 33.0 (exact MT5 SMMA Wilder formula)
+  2. BOOM 1000 (BOOM1000) & CRASH 1000 (CRASH1000) - BB(18, 2.0) + RSI(14):
+     - BOOM 1000: Upward spike >= 5.0 pts, pierces Upper BB by >= 2.0 pts, RSI >= 67.0
+     - CRASH 1000: Downward crash >= 2.5 pts, pierces Lower BB by >= 1.0 pt, RSI <= 33.0
      -> Fires INSTANT Phone (`ntfy`) + Laptop alert (<1s) + 60s Cooldown Done follow-up!
 
 Usage:
@@ -60,19 +57,25 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+DEFAULT_SYMBOLS = ["BOOM1000", "CRASH1000", "BOOM900", "CRASH900"]
 SYMBOL_LABELS = {
     "BOOM1000": "Boom 1000 Index",
     "CRASH1000": "Crash 1000 Index",
+    "BOOM900": "Boom 900 Index",
+    "CRASH900": "Crash 900 Index",
 }
 MT5_SYMBOL_MAP = {
     "BOOM1000": "Boom 1000 Index",
     "CRASH1000": "Crash 1000 Index",
+    "BOOM900": "Boom 900 Index",
+    "CRASH900": "Crash 900 Index",
 }
 
 
 def load_radar_config() -> dict:
     defaults = {
         "timeframe": "M5",
+        "symbols": list(DEFAULT_SYMBOLS),
         "ntfy_topic": "YOUR_PRIVATE_NTFY_TOPIC",
         "ntfy_server": "https://ntfy.sh",
         "boom_rsi_min": 67.0,
@@ -81,6 +84,11 @@ def load_radar_config() -> dict:
         "crash_min_spike_pts": 2.5,
         "boom_bb_min_pierce_pts": 2.0,
         "crash_bb_min_pierce_pts": 1.0,
+        "boom900_min_spike_pts": 1.5,
+        "crash900_min_spike_pts": 1.5,
+        "boom900_bb_min_pierce_pts": 0.0,
+        "crash900_bb_min_pierce_pts": 0.0,
+        "bc900_require_rsi": False,
         "bb_period": 18,
         "bb_std": 2.0,
         "rsi_period": 14,
@@ -101,6 +109,14 @@ def load_radar_config() -> dict:
     # Environment variable overrides for 24/7 Cloud Hosting (Render / Koyeb / Railway / Fly.io)
     if os.environ.get("RADAR_TIMEFRAME"):
         defaults["timeframe"] = os.environ["RADAR_TIMEFRAME"].strip().upper()
+    if os.environ.get("RADAR_SYMBOLS"):
+        parsed_syms = [
+            s.strip().upper()
+            for s in os.environ["RADAR_SYMBOLS"].split(",")
+            if s.strip().upper() in SYMBOL_LABELS
+        ]
+        if parsed_syms:
+            defaults["symbols"] = parsed_syms
     if os.environ.get("NTFY_TOPIC"):
         defaults["ntfy_topic"] = os.environ["NTFY_TOPIC"].strip()
     if os.environ.get("NTFY_SERVER"):
@@ -117,6 +133,20 @@ def load_radar_config() -> dict:
         defaults["boom_bb_min_pierce_pts"] = float(os.environ["BOOM_BB_MIN_PIERCE"])
     if os.environ.get("CRASH_BB_MIN_PIERCE"):
         defaults["crash_bb_min_pierce_pts"] = float(os.environ["CRASH_BB_MIN_PIERCE"])
+    if os.environ.get("BOOM900_MIN_SPIKE"):
+        defaults["boom900_min_spike_pts"] = float(os.environ["BOOM900_MIN_SPIKE"])
+    if os.environ.get("CRASH900_MIN_SPIKE"):
+        defaults["crash900_min_spike_pts"] = float(os.environ["CRASH900_MIN_SPIKE"])
+    if os.environ.get("BOOM900_BB_MIN_PIERCE"):
+        defaults["boom900_bb_min_pierce_pts"] = float(os.environ["BOOM900_BB_MIN_PIERCE"])
+    if os.environ.get("CRASH900_BB_MIN_PIERCE"):
+        defaults["crash900_bb_min_pierce_pts"] = float(os.environ["CRASH900_BB_MIN_PIERCE"])
+    if os.environ.get("BC900_REQUIRE_RSI"):
+        defaults["bc900_require_rsi"] = os.environ["BC900_REQUIRE_RSI"].strip().lower() in ("1", "true", "yes")
+
+    # Normalize & validate symbols list
+    clean_syms = [str(s).strip().upper() for s in defaults.get("symbols", DEFAULT_SYMBOLS) if str(s).strip().upper() in SYMBOL_LABELS]
+    defaults["symbols"] = clean_syms or list(DEFAULT_SYMBOLS)
     return defaults
 
 
@@ -276,8 +306,10 @@ def start_health_server_if_cloud(radar: "SpikeRadar"):
                 "status": "ALIVE",
                 "started_at": started_at,
                 "render_region": os.environ.get("RENDER_REGION", "unknown"),
+                "symbols": radar.symbols,
                 "timeframe": radar.cfg.get("timeframe", "M5"),
                 "bb": f"{radar.cfg.get('bb_period', 18)}, {radar.cfg.get('bb_std', 2.0)}",
+                "bc900_mode": "BB_ONLY (no RSI filter)" if not radar.cfg.get("bc900_require_rsi", False) else "BB+RSI",
                 "ntfy_topic_set": bool(topic and topic != "YOUR_PRIVATE_NTFY_TOPIC"),
                 "ws_connected": radar.ws_connected,
                 "ws_url": radar.current_ws_url,
@@ -307,11 +339,12 @@ def start_health_server_if_cloud(radar: "SpikeRadar"):
 class SpikeRadar:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self.symbols: List[str] = list(cfg.get("symbols", DEFAULT_SYMBOLS))
         self.alerts = AlertDispatcher(cfg)
-        self.candles: Dict[str, List[dict]] = {"BOOM1000": [], "CRASH1000": []}
+        self.candles: Dict[str, List[dict]] = {sym: [] for sym in self.symbols}
         self.alerted_epochs: Dict[str, int] = {}
         # Pending cooldown watch: symbol -> dict(spike_epoch, spike_extreme, spike_pts)
-        self.pending_cooldown: Dict[str, Optional[dict]] = {"BOOM1000": None, "CRASH1000": None}
+        self.pending_cooldown: Dict[str, Optional[dict]] = {sym: None for sym in self.symbols}
         self._last_heartbeat = 0.0
         self.alerts_sent_count = 0
         self.last_alert_summary = "None yet"
@@ -323,7 +356,7 @@ class SpikeRadar:
 
     def get_live_snapshot(self) -> dict:
         snap = {}
-        for sym in ("BOOM1000", "CRASH1000"):
+        for sym in self.symbols:
             buf = self.candles.get(sym, [])
             if len(buf) >= 25:
                 closes = [b["close"] for b in buf]
@@ -367,7 +400,7 @@ class SpikeRadar:
             return
         live = buf[-1]
         self.pending_cooldown[sym] = None
-        is_boom = sym == "BOOM1000"
+        is_boom = sym.startswith("BOOM")
         curr_p = live["close"]
         # Cancel cooldown ping if a secondary spike pushed beyond the original spike extreme
         if is_boom and (live["high"] > pending["spike_extreme"] + 1.0 or curr_p >= pending["spike_price"] - 0.25):
@@ -405,28 +438,59 @@ class SpikeRadar:
             return
 
         tf_lbl = self.cfg.get("timeframe", "M5")
-        is_boom = sym == "BOOM1000"
-        if is_boom:
-            # Measure true upward spike impulse inside the live candle (works even if M5 drifted down before spiking!)
-            spike_pts = live["close"] - live["low"]
-            bb_pierce = live["close"] - up_bb
-            min_pierce = float(self.cfg.get("boom_bb_min_pierce_pts", 2.0))
-            triggered = (
-                spike_pts >= self.cfg["boom_min_spike_pts"]
-                and bb_pierce >= min_pierce
-                and rsi_val >= self.cfg["boom_rsi_min"]
-            )
-        else:
-            spike_pts = live["high"] - live["close"]
-            bb_pierce = lo_bb - live["close"]
-            min_pierce = float(self.cfg.get("crash_bb_min_pierce_pts", 1.0))
-            triggered = (
-                spike_pts >= self.cfg["crash_min_spike_pts"]
-                and bb_pierce >= min_pierce
-                and rsi_val <= self.cfg["crash_rsi_max"]
-            )
+        is_boom = sym.startswith("BOOM")
+        is_900 = sym.endswith("900")
+        short_name = sym.replace("BOOM", "BOOM ").replace("CRASH", "CRASH ")
 
-        # Deduplicate: max 1 spike alert per candle (or allow re-alert only if a brand-new bigger spike hits >45s later)
+        if is_900:
+            # Boom 900 & Crash 900: Pure M5 Spike Crossing Bollinger Band(18, 2.0) — NO RSI filter by default
+            req_rsi = bool(self.cfg.get("bc900_require_rsi", False))
+            if is_boom:
+                spike_pts = live["close"] - live["low"]
+                bb_pierce = live["high"] - up_bb
+                min_spike = float(self.cfg.get("boom900_min_spike_pts", 1.5))
+                min_pierce = float(self.cfg.get("boom900_bb_min_pierce_pts", 0.0))
+                rsi_ok = (rsi_val >= self.cfg["boom_rsi_min"]) if req_rsi else True
+                triggered = (
+                    spike_pts >= min_spike
+                    and live["high"] > up_bb
+                    and bb_pierce >= min_pierce
+                    and rsi_ok
+                )
+            else:
+                spike_pts = live["high"] - live["close"]
+                bb_pierce = lo_bb - live["low"]
+                min_spike = float(self.cfg.get("crash900_min_spike_pts", 1.5))
+                min_pierce = float(self.cfg.get("crash900_bb_min_pierce_pts", 0.0))
+                rsi_ok = (rsi_val <= self.cfg["crash_rsi_max"]) if req_rsi else True
+                triggered = (
+                    spike_pts >= min_spike
+                    and live["low"] < lo_bb
+                    and bb_pierce >= min_pierce
+                    and rsi_ok
+                )
+        else:
+            # Boom 1000 & Crash 1000: BB(18, 2.0) pierce + RSI(14) confirmation
+            if is_boom:
+                spike_pts = live["close"] - live["low"]
+                bb_pierce = live["close"] - up_bb
+                min_pierce = float(self.cfg.get("boom_bb_min_pierce_pts", 2.0))
+                triggered = (
+                    spike_pts >= self.cfg["boom_min_spike_pts"]
+                    and bb_pierce >= min_pierce
+                    and rsi_val >= self.cfg["boom_rsi_min"]
+                )
+            else:
+                spike_pts = live["high"] - live["close"]
+                bb_pierce = lo_bb - live["close"]
+                min_pierce = float(self.cfg.get("crash_bb_min_pierce_pts", 1.0))
+                triggered = (
+                    spike_pts >= self.cfg["crash_min_spike_pts"]
+                    and bb_pierce >= min_pierce
+                    and rsi_val <= self.cfg["crash_rsi_max"]
+                )
+
+        # Deduplicate: max 1 spike alert per M5 candle
         last_ep = self.alerted_epochs.get(sym)
         if triggered and last_ep != live["epoch"]:
             self.alerted_epochs[sym] = live["epoch"]
@@ -441,12 +505,23 @@ class SpikeRadar:
             }
             self.alerts_sent_count += 1
             self.last_alert_summary = f"{datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} {label} [{tf_lbl}] {'+' if is_boom else '-'}{spike_pts:.1f}pts BB+{bb_pierce:.1f} RSI={rsi_val:.1f}"
+            if is_900:
+                title = f"{short_name} [{tf_lbl}] BB CROSS SPIKE!"
+                hint = (
+                    "Crossed Upper BB - watch for clean RED cooldown."
+                    if is_boom
+                    else "Crossed Lower BB - watch for 2 clean GREEN M5 candles."
+                )
+            else:
+                title = f"{short_name} [{tf_lbl}] SPIKE ALERT!"
+                hint = f"Wait for 1m clean {'RED' if is_boom else 'GREEN'} cooldown before acting."
+
             self.alerts.send(
-                title=f"{'BOOM' if is_boom else 'CRASH'} 1000 [{tf_lbl}] SPIKE ALERT!",
+                title=title,
                 message=(
                     f"{label} ({tf_lbl}): {'+' if is_boom else '-'}{spike_pts:.1f} pts spike @ {live['close']:.2f}\n"
-                    f"{tf_lbl} RSI({self.cfg['rsi_period']}): {rsi_val:.1f} | Pierced {'Upper' if is_boom else 'Lower'} BB({self.cfg['bb_period']},{self.cfg['bb_std']:.1f}) @ {bb_lvl:.2f} by +{bb_pierce:.1f} pts [OK]\n"
-                    f"Wait for 1m clean {'RED' if is_boom else 'GREEN'} cooldown before acting."
+                    f"Crossed {'Upper' if is_boom else 'Lower'} BB({self.cfg['bb_period']},{self.cfg['bb_std']:.1f}) @ {bb_lvl:.2f} by +{bb_pierce:.1f} pts | {tf_lbl} RSI({self.cfg['rsi_period']}): {rsi_val:.1f} [OK]\n"
+                    f"{hint}"
                 ),
                 priority="high",
                 tags="rotating_light,chart_with_upwards_trend" if is_boom else "rotating_light,chart_with_downwards_trend",
@@ -461,7 +536,7 @@ class SpikeRadar:
 
     def _log_status_line(self):
         parts = []
-        for sym in ("BOOM1000", "CRASH1000"):
+        for sym in self.symbols:
             buf = self.candles[sym]
             if len(buf) >= 25:
                 closes = [b["close"] for b in buf]
@@ -499,7 +574,8 @@ class SpikeRadar:
             log.warning(f"MT5 unavailable ({mt5.last_error()}); falling back to Deriv Cloud WebSocket...")
             return False
 
-        for code, mt5_sym in MT5_SYMBOL_MAP.items():
+        active_mt5_map = {code: MT5_SYMBOL_MAP[code] for code in self.symbols if code in MT5_SYMBOL_MAP}
+        for code, mt5_sym in active_mt5_map.items():
             mt5.symbol_select(mt5_sym, True)
 
         tf_str = self.cfg.get("timeframe", "M5").upper()
@@ -512,14 +588,14 @@ class SpikeRadar:
         mt5_tf = mt5_tf_map.get(tf_str, mt5.TIMEFRAME_M5)
 
         log.info(
-            f"[READY - MT5 LIVE {tf_str}] Watching Boom 1000 (Upper BB({self.cfg['bb_period']},{self.cfg['bb_std']}) + RSI>={self.cfg['boom_rsi_min']}) & "
-            f"Crash 1000 (Lower BB({self.cfg['bb_period']},{self.cfg['bb_std']}) + RSI<={self.cfg['crash_rsi_max']}) every 1s -> ntfy '{self.cfg['ntfy_topic']}'"
+            f"[READY - MT5 LIVE {tf_str}] Watching {', '.join(self.symbols)} | "
+            f"BB({self.cfg['bb_period']},{self.cfg['bb_std']}) (900=BB Cross Only, 1000=BB+RSI) every 1s -> ntfy '{self.cfg['ntfy_topic']}'"
         )
 
         initialized_syms = set()
         try:
             while True:
-                for code, mt5_sym in MT5_SYMBOL_MAP.items():
+                for code, mt5_sym in active_mt5_map.items():
                     rates = mt5.copy_rates_from_pos(mt5_sym, mt5_tf, 0, 120)
                     if rates is None or len(rates) < 25:
                         continue
@@ -536,10 +612,10 @@ class SpikeRadar:
                     if code not in initialized_syms:
                         self.candles[code] = bars
                         initialized_syms.add(code)
-                        if len(initialized_syms) == 2:
+                        if len(initialized_syms) == len(active_mt5_map):
                             self._log_status_line()
                             if smoke_only:
-                                log.info(f"[SMOKE TEST PASSED] Live MT5 {tf_str} stream & BB({self.cfg['bb_period']},{self.cfg['bb_std']})/RSI verified!")
+                                log.info(f"[SMOKE TEST PASSED] Live MT5 {tf_str} stream & BB({self.cfg['bb_period']},{self.cfg['bb_std']})/RSI verified for {len(active_mt5_map)} symbols!")
                                 return True
                     else:
                         prev_epoch = self.candles[code][-1]["epoch"]
@@ -576,7 +652,7 @@ class SpikeRadar:
                     backoff = 3
                     tf_str = self.cfg.get("timeframe", "M5").upper()
                     gran = get_timeframe_granularity(tf_str)
-                    for sym in ("BOOM1000", "CRASH1000"):
+                    for sym in self.symbols:
                         req = {
                             "ticks_history": sym,
                             "adjust_start_time": 1,
@@ -588,8 +664,8 @@ class SpikeRadar:
                         }
                         await ws.send(json.dumps(req))
                     log.info(
-                        f"[READY - CLOUD WS {tf_str}] Watching BOOM1000 (Upper BB({self.cfg['bb_period']},{self.cfg['bb_std']}) + RSI>={self.cfg['boom_rsi_min']}) & "
-                        f"CRASH1000 (Lower BB({self.cfg['bb_period']},{self.cfg['bb_std']}) + RSI<={self.cfg['crash_rsi_max']}) -> ntfy '{self.cfg['ntfy_topic']}'"
+                        f"[READY - CLOUD WS {tf_str}] Watching {', '.join(self.symbols)} | "
+                        f"BB({self.cfg['bb_period']},{self.cfg['bb_std']}) (900=BB Cross Only, 1000=BB+RSI) -> ntfy '{self.cfg['ntfy_topic']}'"
                     )
 
                     async def _keepalive_ping():
@@ -633,10 +709,10 @@ class SpikeRadar:
                                         for c in data.get("candles", [])
                                     ]
                                     got_history.add(sym)
-                                    if len(got_history) == 2:
+                                    if len(got_history) == len(self.symbols):
                                         self._log_status_line()
                                         if smoke_only:
-                                            log.info("[SMOKE TEST PASSED] Live Deriv stream & BB/RSI indicators verified!")
+                                            log.info(f"[SMOKE TEST PASSED] Live Deriv stream & BB/RSI indicators verified for {len(self.symbols)} symbols!")
                                             return
 
                             elif msg_type == "ohlc":
@@ -673,7 +749,7 @@ def main():
         log.info(f"Sending test alert to ntfy topic '{cfg['ntfy_topic']}' + laptop...")
         ok = dispatcher._send_ntfy(
             "Spike Radar Test [OK]",
-            "Your Boom 1000 & Crash 1000 Spike Radar is connected! You will get <1s alerts right here.",
+            "Your Boom/Crash 900 & 1000 Spike Radar is connected! You will get <1s alerts right here.",
             "high",
             "bell,white_check_mark",
         )
