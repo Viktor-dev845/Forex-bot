@@ -186,15 +186,37 @@ def compute_rsi_wilder(closes: List[float], period: int = 14) -> Optional[float]
     return 100.0 - (100.0 / (1.0 + rs))
 
 
+def sanitize_ntfy_topic(raw: str) -> str:
+    """Clean accidental full URLs, quotes, slashes, or whitespace in NTFY_TOPIC env var."""
+    s = str(raw or "").strip().strip('"').strip("'").strip()
+    for prefix in ("https://ntfy.sh/", "http://ntfy.sh/"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+    return s.strip("/").strip()
+
+
+def mask_topic(topic: str) -> str:
+    if not topic:
+        return "<EMPTY>"
+    if len(topic) <= 8:
+        return f"{topic[:2]}... (len={len(topic)})"
+    return f"{topic[:4]}...{topic[-4:]} (len={len(topic)})"
+
+
 # ------------------------------------------------------------------
 # Dual Notification Dispatcher: Phone (`ntfy`) + Laptop (Sound/Popup)
 # ------------------------------------------------------------------
 class AlertDispatcher:
     def __init__(self, cfg: dict):
         self.ntfy_server = cfg["ntfy_server"].rstrip("/")
-        self.ntfy_topic = cfg["ntfy_topic"]
+        self.ntfy_topic = sanitize_ntfy_topic(cfg["ntfy_topic"])
         self.laptop_sound = bool(cfg.get("laptop_sound", True)) and platform.system() == "Windows"
         self.laptop_popup = bool(cfg.get("laptop_popup", True)) and platform.system() == "Windows"
+        self.ntfy_ok_count = 0
+        self.ntfy_fail_count = 0
+        self.last_ntfy_status: Optional[int] = None
+        self.last_ntfy_error: Optional[str] = None
+        self.last_ntfy_at: Optional[str] = None
 
     def send(self, title: str, message: str, priority: str = "high", tags: str = "chart_with_upwards_trend", is_boom: bool = True):
         log.info(f"[ALERT] {title} :: {message}")
@@ -209,23 +231,44 @@ class AlertDispatcher:
 
     def _send_ntfy(self, title: str, message: str, priority: str, tags: str) -> bool:
         url = f"{self.ntfy_server}/{self.ntfy_topic}"
-        try:
-            resp = requests.post(
-                url,
-                data=message.encode("utf-8"),
-                headers={
-                    "Title": title,
-                    "Priority": priority,
-                    "Tags": tags,
-                },
-                timeout=8,
-            )
-            if resp.status_code == 200:
-                log.info(f"[PHONE PUSH OK] Delivered to ntfy topic '{self.ntfy_topic}'")
-                return True
-            log.warning(f"[PHONE PUSH WARN] ntfy returned HTTP {resp.status_code}: {resp.text[:120]}")
-        except Exception as e:
-            log.error(f"[PHONE PUSH ERROR] Failed to reach ntfy: {e}")
+        safe_title = str(title).encode("ascii", errors="ignore").decode("ascii").strip() or "Spike Radar Alert"
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    url,
+                    data=message.encode("utf-8"),
+                    headers={
+                        "Title": safe_title,
+                        "Priority": priority,
+                        "Tags": tags,
+                        "User-Agent": "BoomCrashSpikeRadar/2.1",
+                    },
+                    timeout=10,
+                )
+                self.last_ntfy_status = resp.status_code
+                self.last_ntfy_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+                if resp.status_code == 200:
+                    self.ntfy_ok_count += 1
+                    self.last_ntfy_error = None
+                    log.info(f"[PHONE PUSH OK] Delivered to ntfy topic '{mask_topic(self.ntfy_topic)}'")
+                    return True
+                self.last_ntfy_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                log.warning(f"[PHONE PUSH WARN] ntfy returned {self.last_ntfy_error}")
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                self.ntfy_fail_count += 1
+                return False
+            except Exception as e:
+                self.last_ntfy_status = None
+                self.last_ntfy_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+                self.last_ntfy_error = str(e)[:160]
+                log.error(f"[PHONE PUSH ERROR] Failed to reach ntfy: {e}")
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                self.ntfy_fail_count += 1
+                return False
         return False
 
     @staticmethod
@@ -283,6 +326,13 @@ def start_health_server_if_cloud(radar: "SpikeRadar"):
                     "ws_connected": radar.ws_connected,
                     "ws_url": radar.current_ws_url,
                     "last_error": radar.last_error,
+                    "ntfy_server": radar.alerts.ntfy_server,
+                    "ntfy_topic_masked": mask_topic(radar.alerts.ntfy_topic),
+                    "ntfy_ok_count": radar.alerts.ntfy_ok_count,
+                    "ntfy_fail_count": radar.alerts.ntfy_fail_count,
+                    "last_ntfy_status": radar.alerts.last_ntfy_status,
+                    "last_ntfy_error": radar.alerts.last_ntfy_error,
+                    "last_ntfy_at": radar.alerts.last_ntfy_at,
                     "last_msg_types": radar.recent_msg_types[-10:],
                     "last_raw_sample": radar.last_raw_sample,
                     "candle_counts": {k: len(v) for k, v in radar.candles.items()},
@@ -348,6 +398,7 @@ class SpikeRadar:
         self._last_heartbeat = 0.0
         self.alerts_sent_count = 0
         self.last_alert_summary = "None yet"
+        self._startup_ping_sent = False
         self.ws_connected = False
         self.current_ws_url = None
         self.last_error = None
@@ -714,6 +765,18 @@ class SpikeRadar:
                                         if smoke_only:
                                             log.info(f"[SMOKE TEST PASSED] Live Deriv stream & BB/RSI indicators verified for {len(self.symbols)} symbols!")
                                             return
+                                        if (not self._startup_ping_sent) and os.environ.get("PORT"):
+                                            self._startup_ping_sent = True
+                                            self.alerts.send(
+                                                title="SPIKE RADAR ONLINE [4 SYMBOLS]",
+                                                message=(
+                                                    f"Cloud Radar active on {', '.join(self.symbols)} ({tf_str}, BB({self.cfg['bb_period']},{self.cfg['bb_std']:.1f})).\n"
+                                                    "Boom/Crash 900 = pure BB cross | Boom/Crash 1000 = BB + RSI."
+                                                ),
+                                                priority="default",
+                                                tags="satellite,white_check_mark",
+                                                is_boom=True,
+                                            )
 
                             elif msg_type == "ohlc":
                                 ohlc = data["ohlc"]
