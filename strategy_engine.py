@@ -106,7 +106,7 @@ class EnsembleStrategy(AIStrategy):
     def __init__(self, config: dict):
         super().__init__(config)
         # Default equal weights. These can be updated by the bot based on model performance.
-        self.model_weights = {'xgboost': 0.5, 'lstm': 0.5}
+        self.model_weights = {'xgboost': 0.35, 'lstm': 0.35, 'transformer': 0.30}
         ensemble_config = config.get('model', {}).get('ensemble', {})
         self.min_model_confidence = ensemble_config.get('min_model_confidence', 0.52)
         self.require_model_agreement = ensemble_config.get('require_model_agreement', True)
@@ -157,12 +157,13 @@ class EnsembleStrategy(AIStrategy):
         if has_position:
             pos_side = position_info['side']
             
-            # Exit if ANY model signals or weighted average crosses threshold
+            # Exit based on WEIGHTED AVERAGE only (not any single model)
+            # Fixed: "any model exits" was triggering constant premature closes
             if pos_side == 'long':
-                if weighted_pred < self.long_exit_threshold or any(p < self.long_exit_threshold for p in predictions.values()):
+                if weighted_pred < self.long_exit_threshold:
                     return TradeAction.CLOSE_POSITION
             elif pos_side == 'short':
-                if weighted_pred > self.short_exit_threshold or any(p > self.short_exit_threshold for p in predictions.values()):
+                if weighted_pred > self.short_exit_threshold:
                     return TradeAction.CLOSE_POSITION
         
         # If no position, check for entry using WEIGHTED AVERAGE (not all-agree)

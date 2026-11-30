@@ -43,7 +43,7 @@ class FeatureEngine:
 
         return df_scaled
 
-    def generate_features(self, df):
+    def generate_features(self, df, is_synthetic=False):
         """
         Add technical indicators to the dataframe.
         """
@@ -289,6 +289,14 @@ class FeatureEngine:
         mf_multiplier = ((data['Close'] - data['Low']) - (data['High'] - data['Close'])) / (data['High'] - data['Low'] + 1e-10)
         mf_volume = mf_multiplier * data['Volume']
         data['CMF'] = mf_volume.rolling(20).sum() / (data['Volume'].rolling(20).sum() + 1e-10)
+
+        # --- Synthetic Volume Cleanup ---
+        # Synthetic indices have artificial volume — VWAP, CMF, and Volume_Change
+        # are noise features that degrade model quality. Zero them out.
+        if is_synthetic:
+            for col in ['VWAP', 'Dist_VWAP', 'CMF', 'Volume_Change']:
+                if col in data.columns:
+                    data[col] = 0.0
 
         # --- Cleanup ---
         # Instead of generic dropna, we drop only the initialization rows

@@ -51,13 +51,13 @@ def setup_logging(log_dir: str = "logs", level: int = logging.INFO) -> logging.L
     logger.addHandler(console_handler)
     
     # Main log file (all messages)
-    file_handler = logging.FileHandler(f"{log_dir}/trading.log")
+    file_handler = logging.FileHandler(f"{log_dir}/trading.log", encoding="utf-8")
     file_handler.setLevel(level)
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
     
     # Error log file (errors only)
-    error_handler = logging.FileHandler(f"{log_dir}/errors.log")
+    error_handler = logging.FileHandler(f"{log_dir}/errors.log", encoding="utf-8")
     error_handler.setLevel(logging.ERROR)
     error_handler.setFormatter(formatter)
     logger.addHandler(error_handler)
@@ -145,6 +145,11 @@ class AlertManager:
         self.smtp_user = config.get('smtp_user', "")
         self.smtp_password = config.get('smtp_password', "")
         self.alert_email = config.get('alert_email', "")
+
+        # ntfy Phone Push Setup (instant <1s mobile alerts, non-blocking)
+        self.ntfy_enabled = bool(config.get('ntfy_enabled', False))
+        self.ntfy_topic = str(config.get('ntfy_topic', "")).strip()
+        self.ntfy_server = str(config.get('ntfy_server', "https://ntfy.sh")).strip().rstrip("/")
         
         self.logger = logging.getLogger("trading_bot.alerts")
         
@@ -161,7 +166,7 @@ class AlertManager:
         else:
             self.telegram = None
         
-    def send_alert(self, subject: str, message: str, level: str = "INFO"):
+    def send_alert(self, subject: str, message: str, level: str = "INFO", tags: str = "robot"):
         """Send an alert through configured channels."""
         # Always log the alert
         log_method = getattr(self.logger, level.lower(), self.logger.info)
@@ -170,6 +175,10 @@ class AlertManager:
         # Send email if enabled
         if self.email_enabled:
             self._send_email(subject, message)
+
+        # Send ntfy phone push asynchronously if enabled
+        if self.ntfy_enabled and self.ntfy_topic:
+            self._send_ntfy_async(subject, message, level=level, tags=tags)
             
         # Send Telegram if enabled
         if self.telegram:
@@ -180,6 +189,24 @@ class AlertManager:
             
             tg_msg = f"{icon} *{subject}*\n{message}"
             self.telegram.send_message(tg_msg)
+
+    def _send_ntfy_async(self, subject: str, message: str, level: str = "INFO", tags: str = "robot"):
+        import threading
+        def _post():
+            try:
+                import requests
+                prio = "high" if level in ("WARNING", "ERROR", "CRITICAL") else "default"
+                safe_title = f"[FX BOT] {subject}"
+                safe_title = "".join(ch for ch in safe_title if 32 <= ord(ch) < 127)
+                requests.post(
+                    f"{self.ntfy_server}/{self.ntfy_topic}",
+                    data=message.encode("utf-8"),
+                    headers={"Title": safe_title, "Priority": prio, "Tags": tags},
+                    timeout=6,
+                )
+            except Exception as e:
+                self.logger.warning(f"ntfy push failed: {e}")
+        threading.Thread(target=_post, daemon=True).start()
             
     def _send_email(self, subject: str, message: str):
         """Send email alert."""
@@ -199,12 +226,20 @@ class AlertManager:
         except Exception as e:
             self.logger.error(f"Failed to send email alert: {e}")
             
-    def alert_trade_executed(self, symbol: str, side: str, quantity: int, price: float):
+    def alert_trade_executed(self, symbol: str, side: str, quantity: float, price: float, notes: str = ""):
         """Alert when a trade is executed."""
+        side_up = side.upper()
+        decimals = 3 if "JPY" in symbol.upper() else 5
+        price_str = f"{price:.{decimals}f}" if price < 500 else f"{price:.2f}"
+        body = f"{side_up} {quantity} {symbol} @ {price_str}"
+        if notes:
+            body += f"\n{notes}"
+        tag = "moneybag" if side_up == "CLOSE" else ("chart_with_upwards_trend" if side_up == "BUY" else "chart_with_downwards_trend")
         self.send_alert(
-            subject=f"Trade Executed: {side.upper()} {symbol}",
-            message=f"Executed {side} order: {quantity} {symbol} @ ${price:.2f}",
-            level="INFO"
+            subject=f"{side_up} {symbol}",
+            message=body,
+            level="INFO",
+            tags=tag,
         )
         # Using dedicated trade alert format for Telegram if available
         if self.telegram:
@@ -338,7 +373,7 @@ class BotMonitor:
         
         self.performance.record_trade()
         self.alerts.alert_trade_executed(
-            trade.symbol, trade.side, trade.quantity, trade.price
+            trade.symbol, trade.side, trade.quantity, trade.price, notes=trade.notes or ""
         )
         
     def get_recent_trades(self, limit=50):

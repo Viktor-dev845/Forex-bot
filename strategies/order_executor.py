@@ -79,6 +79,10 @@ class OrderExecutor(ABC):
         """Close an open position. For binary options, this sells the option early."""
         pass
 
+    def modify_position(self, symbol: str, order_id: str, stop_loss: float, take_profit: Optional[float] = None) -> bool:
+        """Modify SL and TP of an open position."""
+        return False
+
 
 class PaperTradingExecutor(OrderExecutor):
     """
@@ -161,48 +165,50 @@ class PaperTradingExecutor(OrderExecutor):
         return order
     
     def _execute_order(self, order: Order, price: float) -> bool:
-        """Execute the order and update positions/cash."""
-        total_cost = price * order.quantity
-        
-        # Simple cash model: Buying cost money, Selling gives money
-        if order.side == OrderSide.BUY:
-            if self.cash < total_cost:
-                return False
-            self.cash -= total_cost
-        else:
-            self.cash += total_cost
-            
-        # Update Position
+        """Execute the order and update positions/cash using CFD margin model."""
         symbol = order.symbol
         if symbol not in self.positions:
-            self.positions[symbol] = {'qty': 0, 'avg_price': 0, 'stop_loss': None, 'take_profit': None}
+            self.positions[symbol] = {'qty': 0.0, 'avg_price': 0.0, 'stop_loss': None, 'take_profit': None}
             
         pos = self.positions[symbol]
-        current_qty = pos.get('qty', 0)
+        current_qty = pos.get('qty', 0.0)
         signed_order_qty = order.quantity if order.side == OrderSide.BUY else -order.quantity
         new_qty = current_qty + signed_order_qty
+
+        # Detect if we are closing/reducing an existing position
+        is_closing = (current_qty > 0 and signed_order_qty < 0) or (current_qty < 0 and signed_order_qty > 0)
         
-        # Update Avg Price
-        # Case 1: Increasing position (Long->More Long, Short->More Short, Flat->Any)
-        increasing = (current_qty == 0) or (current_qty > 0 and signed_order_qty > 0) or (current_qty < 0 and signed_order_qty < 0)
-        
-        # Case 2: Flipping position (Long->Short, Short->Long)
-        flipping = (current_qty > 0 and new_qty < 0) or (current_qty < 0 and new_qty > 0)
-        
-        if increasing:
-            total_current_val = abs(current_qty) * pos.get('avg_price', 0)
-            total_order_val = order.quantity * price
-            if abs(new_qty) > 0:
-                pos['avg_price'] = (total_current_val + total_order_val) / abs(new_qty)
+        if is_closing:
+            # Closing portion: realizes PnL directly without requiring full notional cash
+            closing_qty = min(abs(current_qty), order.quantity)
+            if current_qty > 0:
+                pnl = (price - pos.get('avg_price', price)) * closing_qty
             else:
-                 pos['avg_price'] = 0
-                 
-        elif flipping:
-            # If flipping, the avg price becomes the new entry price for the remainder
-            pos['avg_price'] = price
+                pnl = (pos.get('avg_price', price) - price) * closing_qty
             
-        # If decreasing but not flipping, avg_price stays same (realizing PnL)
-        
+            self.cash += pnl
+            logger.info(f"[PAPER] Closed {closing_qty:.2f} of {symbol} @ ${price:.2f}. Realized PnL: ${pnl:.2f}. New Balance: ${self.cash:.2f}")
+
+            # Check if flipping position
+            if (current_qty > 0 and new_qty < 0) or (current_qty < 0 and new_qty > 0):
+                pos['avg_price'] = price
+            elif abs(new_qty) < 1e-9:
+                pos['avg_price'] = 0.0
+        else:
+            # Opening new or adding to existing position
+            leverage = getattr(self, 'leverage', 100.0)
+            req_margin = (price * order.quantity) / leverage
+            if self.cash <= 0:
+                logger.warning(f"[PAPER] Order rejected: Account depleted (Cash: ${self.cash:.2f})")
+                return False
+
+            total_val = abs(current_qty) * pos.get('avg_price', 0.0) + order.quantity * price
+            if abs(new_qty) > 1e-9:
+                pos['avg_price'] = total_val / abs(new_qty)
+            else:
+                pos['avg_price'] = 0.0
+
+        pos['order_id'] = order.id
         pos['qty'] = new_qty
         
         # Update SL/TP only if provided in new order
@@ -216,6 +222,23 @@ class PaperTradingExecutor(OrderExecutor):
         
         return True
     
+    def close_position(self, symbol: str, order_id: Optional[str] = None, price: Optional[float] = None) -> bool:
+        """Close an open position for paper trading."""
+        if price is not None:
+            self.current_prices[symbol] = price
+            
+        if symbol in self.positions:
+            pos = self.positions[symbol]
+            qty = abs(pos.get('qty', 0))
+            if qty > 1e-9:
+                side = OrderSide.SELL if pos.get('qty', 0) > 0 else OrderSide.BUY
+                order = self.submit_order(symbol, side, qty, order_type="market")
+                return order.status == OrderStatus.FILLED
+            else:
+                del self.positions[symbol]
+                return True
+        return True
+
     def cancel_order(self, order_id: str) -> bool:
         """Cancel a pending order."""
         if order_id in self.orders and self.orders[order_id].status == OrderStatus.PENDING:
@@ -234,20 +257,25 @@ class PaperTradingExecutor(OrderExecutor):
         return self.positions.get(symbol, {'qty': 0, 'avg_price': 0})
     
     def get_account(self) -> dict:
-        """Get account summary."""
-        # Calculate total position value
-        position_value = sum(
-            self.current_prices.get(sym, pos['avg_price']) * pos['qty']
-            for sym, pos in self.positions.items()
-        )
-        total_equity = self.cash + position_value
-        
+        """Get account summary using CFD unrealized PnL model."""
+        unrealized_pnl = 0.0
+        for sym, pos in self.positions.items():
+            qty = pos.get('qty', 0.0)
+            if abs(qty) > 1e-9:
+                curr_p = self.current_prices.get(sym, pos.get('avg_price', 0.0))
+                entry_p = pos.get('avg_price', 0.0)
+                if qty > 0:
+                    unrealized_pnl += (curr_p - entry_p) * qty
+                else:
+                    unrealized_pnl += (entry_p - curr_p) * abs(qty)
+
+        total_equity = self.cash + unrealized_pnl
         return {
             'cash': self.cash,
-            'position_value': position_value,
+            'position_value': unrealized_pnl,
             'total_equity': total_equity,
             'initial_capital': self.initial_capital,
-            'total_return_pct': ((total_equity - self.initial_capital) / self.initial_capital) * 100
+            'total_return_pct': ((total_equity - self.initial_capital) / self.initial_capital) * 100 if self.initial_capital else 0.0
         }
 
     def get_open_positions(self) -> list:
@@ -259,9 +287,21 @@ class PaperTradingExecutor(OrderExecutor):
                     "symbol": symbol,
                     "qty": abs(pos_data['qty']),
                     "side": "long" if pos_data['qty'] > 0 else "short",
-                    "entry_price": pos_data.get('avg_price', 0)
+                    "entry_price": pos_data.get('avg_price', 0),
+                    "order_id": pos_data.get('order_id', "PAPER-1"),
+                    "sl_price": pos_data.get('stop_loss'),
+                    "tp_price": pos_data.get('take_profit')
                 })
         return positions_list
+
+    def modify_position(self, symbol: str, order_id: str, stop_loss: float, take_profit: Optional[float] = None) -> bool:
+        """Modify SL/TP of an open paper position."""
+        if symbol in self.positions:
+            self.positions[symbol]['stop_loss'] = stop_loss
+            if take_profit is not None:
+                self.positions[symbol]['take_profit'] = take_profit
+            return True
+        return False
 
 
 class AlpacaExecutor(OrderExecutor):
@@ -847,6 +887,13 @@ class MT5Executor(OrderExecutor):
             raise ConnectionError("Could not connect to MetaTrader 5 terminal.")
 
         logger.info(f"Connected to MetaTrader 5 account {self.login} on server {self.server}")
+        t_info = mt5.terminal_info()
+        if t_info is not None and not t_info.trade_allowed:
+            logger.warning("======================================================================")
+            logger.warning("[ACTION REQUIRED] MetaTrader 5 'Algo Trading' button is turned OFF!")
+            logger.warning("Orders WILL BE REJECTED (retcode 10027) until you click 'Algo Trading'")
+            logger.warning("in the top toolbar of MetaTrader 5 so the icon turns GREEN.")
+            logger.warning("======================================================================")
 
     def _map_symbol(self, symbol: str) -> str:
         """Map common short codes to MT5 full names."""
@@ -879,7 +926,8 @@ class MT5Executor(OrderExecutor):
 
     def submit_order(self, symbol: str, side: OrderSide, quantity: int,
                      order_type: str = "market", limit_price: Optional[float] = None,
-                     stop_loss: Optional[float] = None, take_profit: Optional[float] = None) -> Order:
+                     stop_loss: Optional[float] = None, take_profit: Optional[float] = None,
+                     comment: Optional[str] = None, magic: Optional[int] = None) -> Order:
         import MetaTrader5 as mt5
         
         # Map symbol name
@@ -895,42 +943,99 @@ class MT5Executor(OrderExecutor):
             logger.error(f"[MT5] Failed to get tick info for {symbol}")
             return self._create_rejected_order(symbol, side, quantity, order_type)
 
-        # Prepare the request
+        # Ensure SL/TP respect broker minimum stops_level so Deriv never rejects valid orders
+        sym_info = mt5.symbol_info(symbol)
+        min_stop_dist = 0.0
+        digits = 4
+        if sym_info is not None:
+            digits = sym_info.digits
+            min_stop_dist = (sym_info.trade_stops_level * sym_info.point) + (50 * sym_info.point)
+
+        # Prepare the request (MT5 enforces 31-char ASCII max on order comment)
+        safe_comment = "".join(ch for ch in (comment or "FXBot_Auto") if 32 <= ord(ch) < 127)[:31]
+        safe_magic = int(magic) if magic is not None else 400100
+        price = tick.ask if side == OrderSide.BUY else tick.bid
+        ref_close_price = tick.bid if side == OrderSide.BUY else tick.ask
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
             "volume": float(quantity),
             "type": mt5.ORDER_TYPE_BUY if side == OrderSide.BUY else mt5.ORDER_TYPE_SELL,
-            "price": tick.ask if side == OrderSide.BUY else tick.bid,
+            "price": price,
             "type_filling": mt5.ORDER_FILLING_FOK,
             "deviation": 20,
-            "comment": "python script order",
+            "magic": safe_magic,
+            "comment": safe_comment,
             "type_time": mt5.ORDER_TIME_GTC,
         }
 
         if stop_loss:
-            request["sl"] = float(stop_loss)
+            sl_val = float(stop_loss)
+            if min_stop_dist > 0:
+                if side == OrderSide.SELL and sl_val < ref_close_price + min_stop_dist:
+                    sl_val = round(ref_close_price + min_stop_dist, digits)
+                elif side == OrderSide.BUY and sl_val > ref_close_price - min_stop_dist:
+                    sl_val = round(ref_close_price - min_stop_dist, digits)
+            request["sl"] = round(sl_val, digits)
         if take_profit:
-            request["tp"] = float(take_profit)
-        
+            tp_val = float(take_profit)
+            if min_stop_dist > 0:
+                if side == OrderSide.SELL and tp_val > ref_close_price - min_stop_dist:
+                    tp_val = round(ref_close_price - min_stop_dist, digits)
+                elif side == OrderSide.BUY and tp_val < ref_close_price + min_stop_dist:
+                    tp_val = round(ref_close_price + min_stop_dist, digits)
+            request["tp"] = round(tp_val, digits)
+
         # Execute the order
         result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(f"[MT5] Order placed successfully: {side.value} {quantity} {symbol}")
+
+        if result is None:
+            logger.error(f"[MT5] order_send returned None for {symbol}. Last error: {mt5.last_error()}")
+            return self._create_rejected_order(symbol, side, quantity, order_type)
+
+        # Check for MT5 Algo Trading disabled by client (10027) - do NOT retry without SL/TP
+        if result.retcode == 10027:
+            logger.error(
+                "[MT5] [ACTION REQUIRED] Order rejected (retcode=10027): 'Algo Trading' is DISABLED in MetaTrader 5! "
+                "Open MetaTrader 5 and click the 'Algo Trading' button in the top toolbar so it turns GREEN."
+            )
+            return self._create_rejected_order(symbol, side, quantity, order_type)
+
+        # Only retry without server-side TP/SL if broker rejected due to INVALID_STOPS (10016)
+        # For Boom/Crash, keep SL protection intact by widening SL instead of dropping it
+        if result.retcode == 10016 and ("sl" in request or "tp" in request):
+            is_spike = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
+            if is_spike:
+                logger.warning(f"[MT5] Invalid stops (10016) on {symbol}. Retrying with widened server-side SL (check_exits manages TP)...")
+                req_safe = request.copy()
+                req_safe.pop("tp", None)
+                safe_sl_dist = max(min_stop_dist * 1.5, 5.0)
+                req_safe["sl"] = round(ref_close_price + safe_sl_dist, digits) if side == OrderSide.SELL else round(ref_close_price - safe_sl_dist, digits)
+                result = mt5.order_send(req_safe)
+            else:
+                logger.warning(f"[MT5] Order with SL/TP rejected (retcode={result.retcode}, comment={result.comment}). Retrying market order without server-side SL/TP (check_exits will manage)...")
+                req_clean = request.copy()
+                req_clean.pop("sl", None)
+                req_clean.pop("tp", None)
+                result = mt5.order_send(req_clean)
+
+        if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(f"[MT5] Order placed successfully: {side.value} {quantity} {symbol} @ {result.price}")
             return Order(
                 id=str(result.order),
                 symbol=symbol,
                 side=side,
                 quantity=quantity,
                 order_type=order_type,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
+                stop_loss=request.get("sl", stop_loss),
+                take_profit=request.get("tp", take_profit),
                 status=OrderStatus.FILLED,
                 filled_price=result.price
             )
         else:
-            logger.error(f"[MT5] Order failed, retcode={result.retcode}, comment={result.comment}")
+            rc = result.retcode if result is not None else "None"
+            cm = result.comment if result is not None else str(mt5.last_error())
+            logger.error(f"[MT5] Order failed, retcode={rc}, comment={cm}")
             return Order(
                 id="ERROR",
                 symbol=symbol,
@@ -1115,7 +1220,9 @@ class MT5Executor(OrderExecutor):
                     "qty": float(pos.volume),
                     "side": "long" if pos.type == mt5.POSITION_TYPE_BUY else "short",
                     "entry_price": float(pos.price_open),
-                    "order_id": str(pos.ticket)
+                    "order_id": str(pos.ticket),
+                    "sl_price": float(pos.sl) if getattr(pos, 'sl', 0) > 0 else None,
+                    "tp_price": float(pos.tp) if getattr(pos, 'tp', 0) > 0 else None
                 })
 
         except Exception as e:
@@ -1156,7 +1263,7 @@ class MT5Executor(OrderExecutor):
             "type": mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
             "price": tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask,
             "type_filling": mt5.ORDER_FILLING_FOK,
-            "deviation": 20,
+            "deviation": 50,
             "comment": "python script close"
         }
         
@@ -1164,8 +1271,52 @@ class MT5Executor(OrderExecutor):
         if result.retcode == mt5.TRADE_RETCODE_DONE:
             logger.info(f"[MT5] Position {ticket} closed successfully.")
             return True
+
+        # If rejected (e.g. price moved), retry once with fresh tick
+        tick_fresh = mt5.symbol_info_tick(symbol_mapped)
+        if tick_fresh:
+            request["price"] = tick_fresh.bid if pos.type == mt5.POSITION_TYPE_BUY else tick_fresh.ask
+            result = mt5.order_send(request)
+            if result.retcode == mt5.TRADE_RETCODE_DONE:
+                logger.info(f"[MT5] Position {ticket} closed successfully on retry.")
+                return True
+
+        logger.error(f"[MT5] Failed to close position {ticket}, retcode={result.retcode}, comment={result.comment}")
+        return False
+
+    def modify_position(self, symbol: str, order_id: str, stop_loss: float, take_profit: Optional[float] = None) -> bool:
+        """Modify SL and TP of an open MT5 position (server-side)."""
+        import MetaTrader5 as mt5
+        try:
+            ticket = int(order_id)
+        except (ValueError, TypeError):
+            return False
+
+        symbol_mapped = self._map_symbol(symbol)
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos or len(pos) == 0:
+            return False
+
+        sym_info = mt5.symbol_info(symbol_mapped)
+        digits = sym_info.digits if sym_info is not None else 4
+
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "symbol": symbol_mapped,
+            "sl": float(round(stop_loss, digits)),
+            "tp": float(round(take_profit, digits)) if take_profit is not None else float(getattr(pos[0], 'tp', 0.0))
+        }
+
+        result = mt5.order_send(request)
+        if result is None:
+            logger.warning(f"[MT5] Position {ticket} SL update returned None: {mt5.last_error()}")
+            return False
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(f"[MT5] Position {ticket} SL/TP updated: SL={round(stop_loss, digits)}")
+            return True
         else:
-            logger.error(f"[MT5] Failed to close position {ticket}, retcode={result.retcode}, comment={result.comment}")
+            logger.warning(f"[MT5] Position {ticket} SL update rejected (retcode={result.retcode}, comment={result.comment})")
             return False
 
 

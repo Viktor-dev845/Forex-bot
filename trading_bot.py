@@ -4,7 +4,7 @@ import time
 import os
 import sys
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 
@@ -18,7 +18,14 @@ except ImportError:
 from strategies.risk_manager import RiskManager
 from strategies.order_executor import OrderExecutor, OrderSide, OrderStatus, PaperTradingExecutor, Order
 from strategies.step_index_strategy import StepIndexStrategy
+from strategies.xauusd_smc_strategy import XAUUSDSMCStrategy, SMCSignalType
+from strategies.institutional_suite import InstitutionalStrategySuite, SuiteAction, SuiteTradeDecision
+from strategies.boom_crash_anti_spike import BoomCrashAntiSpikeStrategy, AntiSpikeSignalType
+from strategies.boom_crash_900_cooldown import BoomCrash900CooldownStrategy, BC900SignalType
+from strategies.forex_multi_engine import ForexMultiEngineStrategy, ForexSignalType
+from utils.news_filter import EconomicNewsFilter
 from utils.retrainer import RetrainingManager
+from auto_retrain import SpikeClassifier, RetrainScheduler
 
 # Suppress Warnings
 from strategy_engine import AIStrategy, EnsembleStrategy, TradeAction
@@ -49,7 +56,12 @@ class TradingBot:
         
         # Market settings
         self.market_type = config.get('bot', {}).get('market_type', 'forex')
-        self.symbols = config.get('markets', {}).get(self.market_type, {}).get('symbols', [])
+        self.symbols = list(config.get('markets', {}).get(self.market_type, {}).get('symbols', []))
+        bc900_cfg = config.get('boom_crash_900', {})
+        if bool(bc900_cfg.get('enabled', False)):
+            for bc_sym in bc900_cfg.get('symbols', ['Boom 900 Index', 'Crash 900 Index']):
+                if bc_sym not in self.symbols:
+                    self.symbols.append(bc_sym)
         
         # Components
         from strategies.risk_manager import RiskParameters
@@ -67,7 +79,6 @@ class TradingBot:
         
         # Order Executor
         if config.get('bot', {}).get('paper_trading', True):
-            from strategies.order_executor import PaperTradingExecutor # Import here to avoid circular dependency if OrderExecutor is also in this file
             self.executor = PaperTradingExecutor(initial_capital=config.get('bot', {}).get('initial_capital', 10000))
         elif config.get('bot', {}).get('market_type') == 'iqoption' and config.get('brokers', {}).get('iqoption', {}).get('enabled'):
             from strategies.order_executor import IQOptionExecutor
@@ -115,9 +126,20 @@ class TradingBot:
         self.initial_training_queue = []
         self.initial_training_thread_running = False
         
-        # Load models for EACH symbol
+        # Load models for EACH symbol (skip legacy ML loading for dedicated Forex 4-Engine Portfolio)
+        fx_port_cfg = config.get('forex_portfolio', {})
+        fx_port_enabled = bool(fx_port_cfg.get('enabled', False))
+        bc900_enabled = bool(config.get('boom_crash_900', {}).get('enabled', False))
         self.models = {}
         for symbol in self.symbols:
+            if fx_port_enabled and symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS:
+                self.monitor.logger.info(f"[{symbol}] Managed by 7-Pair / 12-Engine Verified Forex Portfolio (skipping legacy ML models).")
+                self.models[symbol] = {}
+                continue
+            if bc900_enabled and symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS:
+                self.monitor.logger.info(f"[{symbol}] Managed by Boom/Crash 900 BB-Cooldown Engine (skipping legacy ML models).")
+                self.models[symbol] = {}
+                continue
             self.monitor.logger.info(f"Loading models for {symbol}...")
             self.models[symbol] = {
                 'lstm': self._load_model('lstm', symbol),
@@ -147,11 +169,68 @@ class TradingBot:
         self.entry_prices = {symbol: None for symbol in self.symbols}
         self.position_candle_count = {symbol: 0 for symbol in self.symbols}
         self.oversold_lock = {symbol: False for symbol in self.symbols}
+        self.post_loss_cooldowns = {symbol: None for symbol in self.symbols}
+        self.post_trade_cooldowns = {symbol: None for symbol in self.symbols}
+        self.consecutive_losses = {symbol: {'side': None, 'count': 0} for symbol in self.symbols}
+        self.directional_cooldowns = {symbol: {'side': None, 'until': None} for symbol in self.symbols}
+        self._load_cooldowns()
+        self.h1_data_map = {}
+        self.m30_data_map = {}
+        self.m15_data_map = {}
+        self.last_spike_peak = {symbol: None for symbol in self.symbols}
         self.last_prediction = {}
         self.step_index_strategy = StepIndexStrategy(config=self.config, logger=self.monitor.logger)
+        self.xauusd_strategy = XAUUSDSMCStrategy(config=self.config)
+        self.institutional_suite = InstitutionalStrategySuite(config=self.config)
+        self.boom_crash_strategy = BoomCrashAntiSpikeStrategy(config=self.config, custom_logger=self.monitor.logger)
+        self.bc900_strategy = BoomCrash900CooldownStrategy(config=self.config, custom_logger=self.monitor.logger)
+        self.forex_portfolio = ForexMultiEngineStrategy(config=self.config, custom_logger=self.monitor.logger)
+        self.news_filter = EconomicNewsFilter(config=self.config, custom_logger=self.monitor.logger)
+        self.xauusd_active_signals = {}
+        self.forex_active_signals = {}
+        self.bc900_active_signals = {}
         self.daily_pnl = 0.0
         self.last_trade_day = datetime.now().date()
         self.trading_halted = False
+
+        # Restore today's isolated FXBot PnL from MT5 deals so restarts never reset the daily loss shield
+        if self.config.get('brokers', {}).get('mt5', {}).get('enabled', False) and not isinstance(self.executor, PaperTradingExecutor):
+            try:
+                import MetaTrader5 as mt5
+                from datetime import timezone as _tz
+                utc_now = datetime.now(_tz.utc)
+                utc_start = utc_now.replace(hour=0, minute=0, second=0, microsecond=0)
+                deals_today = mt5.history_deals_get(utc_start, utc_now + timedelta(minutes=5))
+                if deals_today:
+                    fx_today_pnl = 0.0
+                    for d in deals_today:
+                        if getattr(d, 'entry', 0) == 1 and (
+                            getattr(d, 'magic', 0) == 400100
+                            or str(getattr(d, 'symbol', '')).upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS
+                        ):
+                            fx_today_pnl += float(d.profit) + float(getattr(d, 'swap', 0.0)) + float(getattr(d, 'commission', 0.0))
+                    if abs(fx_today_pnl) > 0.001:
+                        self.forex_portfolio.set_daily_pnl(fx_today_pnl, now_utc=utc_now)
+                        self.monitor.logger.info(
+                            f"[FXBot] Restored today's UTC realized PnL from MT5: ${fx_today_pnl:+.2f} "
+                            f"(Daily Loss Shield: -${self.forex_portfolio.daily_loss_limit:.2f})"
+                        )
+            except Exception as e:
+                self.monitor.logger.debug(f"[FXBot] Could not restore today's MT5 PnL on startup: {e}")
+
+        if self.news_filter.enabled:
+            self.news_filter.refresh_if_needed()
+        
+        # ── Spike Classifier + Auto-Retrainer ──────────────────────────
+        if self.market_type in ['synthetics', 'dual']:
+            self.monitor.logger.info("[SPIKE GATE] Loading spike recovery classifier...")
+            self.spike_classifier = SpikeClassifier()
+            self.retrain_scheduler = RetrainScheduler(interval_hours=24)
+            self.retrain_scheduler.start()
+            self.monitor.logger.info("[AUTO-RETRAIN] 24-hour retraining scheduler started.")
+        else:
+            self.spike_classifier = None
+            self.retrain_scheduler = None
         
         # Binary Options Martingale State
         self.martingale_multiplier = 1
@@ -210,9 +289,22 @@ class TradingBot:
                     if symbol in self.symbols:
                         self.positions[symbol] = {
                             'qty': pos.get('qty'),
-                            'side': pos.get('side')
+                            'side': pos.get('side'),
+                            'order_id': pos.get('order_id', 'PAPER-1'),
+                            'sl_price': pos.get('sl_price'),
+                            'tp_price': pos.get('tp_price'),
+                            'entry_price': pos.get('entry_price'),
+                            'entry_time': time.time()
                         }
                         self.entry_prices[symbol] = pos.get('entry_price')
+                        if isinstance(self.executor, PaperTradingExecutor):
+                            self.executor.positions[symbol] = {
+                                'qty': pos.get('qty') if pos.get('side') == 'long' else -pos.get('qty'),
+                                'avg_price': pos.get('entry_price', 0),
+                                'order_id': pos.get('order_id', 'PAPER-1'),
+                                'stop_loss': pos.get('sl_price'),
+                                'take_profit': pos.get('tp_price')
+                            }
                         self.monitor.logger.info(f"  - Restored: {pos['side']} {pos['qty']} {symbol} @ {pos['entry_price']}")
             
             # Restore daily PnL if it's from the same day
@@ -250,10 +342,14 @@ class TradingBot:
                     self.positions[symbol] = {
                         'qty': pos['qty'],
                         'side': pos['side'],
-                        'order_id': pos.get('order_id')
+                        'order_id': pos.get('order_id'),
+                        'sl_price': pos.get('sl_price'),
+                        'tp_price': pos.get('tp_price'),
+                        'entry_price': pos['entry_price'],
+                        'entry_time': time.time()
                     }
                     self.entry_prices[symbol] = pos['entry_price']
-                    self.monitor.logger.info(f"  - Synced from broker: {pos['side']} {pos['qty']} {symbol} @ {pos['entry_price']}")
+                    self.monitor.logger.info(f"  - Synced from broker: {pos['side']} {pos['qty']} {symbol} @ {pos['entry_price']} (SL: {pos.get('sl_price')}, TP: {pos.get('tp_price')})")
 
             # Clear any local positions that are no longer open on the broker
             for symbol in self.symbols:
@@ -398,15 +494,40 @@ class TradingBot:
         if not preprocessor:
             return None
 
+        is_synth = (self.market_type == 'synthetics' or "BOOM" in symbol.upper() or "STEP" in symbol.upper() or "CRASH" in symbol.upper())
         try:
             if model_type == 'xgboost':
-                df_features = preprocessor.generate_features(df)
+                df_features = preprocessor.generate_features(df, is_synthetic=is_synth)
+                # Ensure stationary ratio scaling matches training for non-synthetics
+                if not is_synth and 'Close' in df_features.columns:
+                    for ratio_col in ['FVG_Bull', 'FVG_Bear', 'AO', 'MACD', 'MACD_Signal', 'MACD_Diff', 'EMA_Cross']:
+                        if ratio_col in df_features.columns:
+                            df_features[ratio_col] = df_features[ratio_col] / df_features['Close']
+                
+                # Directly query the loaded XGBoost booster for its exact expected feature names
+                xgb_model = self.models.get(symbol, {}).get('xgboost')
+                if xgb_model is not None and hasattr(xgb_model, 'model') and hasattr(xgb_model.model, 'get_booster'):
+                    try:
+                        expected_cols = xgb_model.model.get_booster().feature_names
+                        if expected_cols:
+                            for col in expected_cols:
+                                if col not in df_features.columns:
+                                    df_features[col] = 0.0
+                            return df_features[expected_cols] if not df_features.empty else None
+                    except Exception:
+                        pass
+
                 ignore_cols = ['Target', 'Future_Return', 'Date', 'index', 'Open', 'High', 'Low', 'Close', 'Volume']
                 feature_cols = [c for c in df_features.columns if c not in ignore_cols]
                 return df_features[feature_cols] if not df_features.empty else None
             
             elif model_type in ['lstm', 'transformer']:
-                df_features = preprocessor.generate_features(df)
+                df_features = preprocessor.generate_features(df, is_synthetic=is_synth)
+                # Ensure stationary ratio scaling matches training for non-synthetics
+                if not is_synth and 'Close' in df_features.columns:
+                    for ratio_col in ['FVG_Bull', 'FVG_Bear', 'AO', 'MACD', 'MACD_Signal', 'MACD_Diff', 'EMA_Cross']:
+                        if ratio_col in df_features.columns:
+                            df_features[ratio_col] = df_features[ratio_col] / df_features['Close']
                 
                 # Normalize numeric columns (MUST use same scaler as training!)
                 feature_columns = [col for col in df_features.columns if df_features[col].dtype in ['float64', 'int64', 'float32', 'int32']]
@@ -471,6 +592,26 @@ class TradingBot:
                     return None
                     
                 sequence = features[-self.seq_length:]
+                if hasattr(sequence, 'values'):
+                    sequence = sequence.values
+
+                # Auto-align feature dimensions to model expected input size
+                expected_size = None
+                if hasattr(model, 'lstm') and hasattr(model.lstm, 'input_size'):
+                    expected_size = model.lstm.input_size
+                elif hasattr(model, 'encoder') and hasattr(model.encoder, 'in_features'):
+                    expected_size = model.encoder.in_features
+                elif hasattr(model, 'input_size'):
+                    expected_size = model.input_size
+
+                if expected_size is not None and hasattr(sequence, 'shape') and len(sequence.shape) >= 2:
+                    curr_features = sequence.shape[-1]
+                    if curr_features > expected_size:
+                        sequence = sequence[:, :expected_size]
+                    elif curr_features < expected_size:
+                        pad = np.zeros((sequence.shape[0], expected_size - curr_features), dtype=sequence.dtype)
+                        sequence = np.hstack([sequence, pad])
+
                 X_tensor = torch.FloatTensor(sequence).unsqueeze(0)
                 with torch.no_grad():
                     logits = model(X_tensor)
@@ -706,6 +847,23 @@ class TradingBot:
             )
             return
 
+        # Daily High-Impact Forex News Briefing (sent once per UTC day to phone via ntfy)
+        if hasattr(self, 'news_filter') and self.news_filter.enabled:
+            if bool(self.config.get('news_filter', {}).get('daily_briefing_ntfy', True)):
+                try:
+                    fx_syms = [s for s in self.symbols if s.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS]
+                    briefing = self.news_filter.get_today_briefing(symbols=fx_syms, once_per_day=True)
+                    if briefing:
+                        self.monitor.logger.info(f"[NEWS SHIELD] {briefing.replace(chr(10), ' | ')}")
+                        self.monitor.alerts.send_alert(
+                            subject="TODAY'S HIGH-IMPACT FOREX NEWS",
+                            message=briefing,
+                            level="INFO",
+                            tags="newspaper,shield",
+                        )
+                except Exception as e:
+                    self.monitor.logger.debug(f"[NEWS SHIELD] Briefing error: {e}")
+
         # Hot Reload Models if Retraining occurred
         if hasattr(self, 'retrainer'):
             symbols_to_reload = list(self.retrainer.reload_needed)
@@ -735,15 +893,7 @@ class TradingBot:
             if 'cash' in account_info and account_info['cash'] is not None:
                 self.monitor.logger.info(f"[BALANCE] Current Account Balance: ${account_info['cash']:.2f} (Daily PnL: {self.daily_pnl:+.2f})")
                 
-                # Check Milestone
-                if account_info['cash'] >= 40.0 and not getattr(self, 'milestone_40_reached', False):
-                    self.monitor.logger.warning("==================================================")
-                    self.monitor.logger.warning("*** MILESTONE REACHED: ACCOUNT BALANCE HIT $40! ***")
-                    self.monitor.logger.warning("==================================================")
-                    self.milestone_40_reached = True
-                elif account_info['cash'] < 40.0:
-                    self.milestone_40_reached = False
-                
+
                 # Check Daily Profit Target
                 daily_target = self.config.get('risk', {}).get('daily_profit_target', 20.0)
                 # Ensure we only prompt once per session if they say yes
@@ -785,13 +935,28 @@ class TradingBot:
             except Exception as e:
                 self.monitor.logger.error(f"Failed to fetch M1 data for Spike Sniper: {e}")
             
-            # Phase 2: Fetch 1H Data for Trend Filter
+            # Phase 2: Fetch H1, M30 & M15 Data (300 bars for full EMA200 warmup on Verified Forex Portfolio)
             try:
-                h1_data_map = fetch_data_mt5(self.symbols, n_candles=50, timeframe="H1")
+                h1_data_map = fetch_data_mt5(self.symbols, n_candles=300, timeframe="H1")
+                self.h1_data_map = h1_data_map or {}
                 if h1_data_map:
                     self.monitor.logger.info(f"Fetched 1H Trend Data for {len(h1_data_map)} symbols.")
             except Exception as e:
                 self.monitor.logger.error(f"Failed to fetch H1 data: {e}")
+
+            try:
+                self.m30_data_map = fetch_data_mt5(self.symbols, n_candles=300, timeframe="M30") or {}
+                if self.m30_data_map:
+                    self.monitor.logger.info(f"Fetched M30 Trend Data for {len(self.m30_data_map)} symbols.")
+            except Exception as e:
+                self.monitor.logger.error(f"Failed to fetch M30 data: {e}")
+
+            try:
+                self.m15_data_map = fetch_data_mt5(self.symbols, n_candles=250, timeframe="M15") or {}
+                if self.m15_data_map:
+                    self.monitor.logger.info(f"Fetched M15 Trend Data for {len(self.m15_data_map)} symbols.")
+            except Exception as e:
+                self.monitor.logger.error(f"Failed to fetch M15 data: {e}")
                 
         elif self.market_type == 'iqoption':
             from data_loader import fetch_iqoption_data
@@ -840,6 +1005,7 @@ class TradingBot:
              return
 
         save_data(data_map)
+        self.current_df_map = data_map
 
         for symbol, df in data_map.items():
             if df is None or df.empty:
@@ -860,47 +1026,56 @@ class TradingBot:
             prediction_input = None
             if strategy_name in ['ensemble', 'any_strong_signal']:
                 predictions = {}
-                
-                # Ensure models are loaded for this symbol
-                if symbol not in self.models or not self.models[symbol]:
-                    self.models[symbol] = {
-                        'xgboost': self._load_model('xgboost', symbol),
-                        'lstm': self._load_model('lstm', symbol),
-                        'transformer': self._load_model('transformer', symbol)
-                    }
-                
-                symbol_models = self.models.get(symbol, {})
-                if symbol_models.get('lstm') is None or symbol_models.get('xgboost') is None or symbol_models.get('transformer') is None:
-                    self.monitor.logger.warning(
-                        f"[{symbol}] Trading skipped: all 3 models (LSTM, XGBoost, Transformer) must be ready."
-                    )
-                    continue
-                
-                for model_type, model in symbol_models.items():
-                    if model is None:
-                        continue
-                    features = self.prepare_features(df.copy(), model_type, symbol)
-                    # Pass model instance explicitly
-                    pred_result = self.make_prediction(features, model, model_type)
-                    
-                    # Only add valid predictions (skip None)
-                    if pred_result is not None:
-                        predictions[model_type] = pred_result
-                
-                # Update ensemble weights based on recent model accuracy
-                model_weights = self.retrainer.get_model_weights(symbol)
-                self.strategy.set_weights(model_weights)
-                
-                log_preds = {k: f"{v:.2%}" for k,v in predictions.items()}
-                log_weights = {k: f"{v:.1%}" for k,v in model_weights.items()}
-                self.monitor.logger.info(f"Ensemble Predictions for {symbol}: {log_preds} (Weights: {log_weights})")
-                
-                # Guard against empty predictions
-                if predictions and len(predictions) > 0:
-                    prediction_input = predictions
+                is_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
+                is_fx_port_sym = bool(self.config.get('forex_portfolio', {}).get('enabled', False)) and (symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS)
+                is_psar_symbol = (symbol == "Step Index") or ("BTC" in symbol.upper() and bool(self.config.get('risk', {}).get('btcusd_use_psar', True)))
+
+                if is_spike_asset or is_fx_port_sym:
+                    # Dedicated Rule-Based Strategy: bypass generic ML ensemble models
+                    prediction_input = {}
                 else:
-                    self.monitor.logger.warning(f"[{symbol}] No valid model predictions available, skipping.")
-                    continue
+                    # Ensure models are loaded for this symbol
+                    if symbol not in self.models or not self.models[symbol]:
+                        self.models[symbol] = {
+                            'xgboost': self._load_model('xgboost', symbol),
+                            'lstm': self._load_model('lstm', symbol),
+                            'transformer': self._load_model('transformer', symbol)
+                        }
+                    
+                    symbol_models = self.models.get(symbol, {})
+                    if not is_psar_symbol and (symbol_models.get('lstm') is None or symbol_models.get('xgboost') is None or symbol_models.get('transformer') is None):
+                        self.monitor.logger.warning(
+                            f"[{symbol}] Trading skipped: all 3 models (LSTM, XGBoost, Transformer) must be ready."
+                        )
+                        continue
+                    
+                    for model_type, model in symbol_models.items():
+                        if model is None:
+                            continue
+                        features = self.prepare_features(df.copy(), model_type, symbol)
+                        # Pass model instance explicitly
+                        pred_result = self.make_prediction(features, model, model_type)
+                        
+                        # Only add valid predictions (skip None)
+                        if pred_result is not None:
+                            predictions[model_type] = pred_result
+                    
+                    # Update ensemble weights based on recent model accuracy
+                    model_weights = self.retrainer.get_model_weights(symbol)
+                    self.strategy.set_weights(model_weights)
+                    
+                    log_preds = {k: f"{v:.2%}" for k,v in predictions.items()}
+                    log_weights = {k: f"{v:.1%}" for k,v in model_weights.items()}
+                    self.monitor.logger.info(f"Ensemble Predictions for {symbol}: {log_preds} (Weights: {log_weights})")
+                    
+                    # Guard against empty predictions
+                    if predictions and len(predictions) > 0:
+                        prediction_input = predictions
+                    elif is_psar_symbol:
+                        prediction_input = {}
+                    else:
+                        self.monitor.logger.warning(f"[{symbol}] No valid model predictions available, skipping.")
+                        continue
             
             else: # single 'ai' strategy
                 model_type = self.config.get('model', {}).get('type', 'xgboost')
@@ -923,8 +1098,12 @@ class TradingBot:
             if prediction_input is not None:
                 # For ensemble, calculate average probability for dashboard display
                 if isinstance(prediction_input, dict):
-                    avg_prob = sum(prediction_input.values()) / len(prediction_input)
-                    signal = "UP" if avg_prob > 0.5 else "DOWN"
+                    if prediction_input:
+                        avg_prob = sum(prediction_input.values()) / len(prediction_input)
+                        signal = "UP" if avg_prob > 0.5 else "DOWN"
+                    else:
+                        avg_prob = 0.5
+                        signal = "NEUTRAL"
                     self.last_prediction[symbol] = {
                         "prob": avg_prob,
                         "signal": signal,
@@ -932,24 +1111,25 @@ class TradingBot:
                         "ensemble": prediction_input  # Keep individual predictions
                     }
                 else:
-                    signal = "UP" if prediction_input > 0.5 else "DOWN"
+                    signal = "UP" if (prediction_input is not None and prediction_input > 0.5) else "DOWN"
                     self.last_prediction[symbol] = {
-                        "prob": prediction_input,
+                        "prob": prediction_input or 0.5,
                         "signal": signal,
                         "timestamp": datetime.now().isoformat()
                     }
                 # Calculate Macro Trend Context (1H for Synthetics, 15m for IQOption)
                 trend_context = None
-                if symbol in h1_data_map:
-                    h1_df = h1_data_map[symbol]
-                    if not h1_df.empty and len(h1_df) > 49:
+                h1_src = getattr(self, 'h1_data_map', {}) or h1_data_map
+                if symbol in h1_src:
+                    h1_df = h1_src[symbol]
+                    if h1_df is not None and not h1_df.empty and len(h1_df) > 49:
                          # Simple Trend: Price > SMA 50 ?
                          sma_50 = h1_df['Close'].rolling(window=50).mean().iloc[-1]
                          h1_price = h1_df['Close'].iloc[-1]
                          trend_context = 'UP' if h1_price > sma_50 else 'DOWN'
                          self.monitor.logger.info(f"[{symbol}] Macro Trend Context: {trend_context}")
                     
-                    self.execute_strategy(symbol, prediction_input, current_price, trend_context=trend_context, df=df)
+                self.execute_strategy(symbol, prediction_input, current_price, trend_context=trend_context, df=df)
 
 
         # 5. Save state for dashboard
@@ -964,6 +1144,27 @@ class TradingBot:
 
         position_info = self.positions.get(symbol)
         
+        # Check post-loss and post-trade cooldowns for this symbol before entering new positions
+        if not position_info:
+            cooldown_until = self.post_loss_cooldowns.get(symbol)
+            if cooldown_until and datetime.now() < cooldown_until:
+                rem_mins = (cooldown_until - datetime.now()).total_seconds() / 60.0
+                self.monitor.logger.info(
+                    f"[{symbol}] In post-loss cooldown ({rem_mins:.1f} min remaining). "
+                    "Pausing new entries to avoid secondary spike clusters."
+                )
+                return
+
+            # Check Universal Post-Trade Cooldown (Step Index & Synthetics)
+            pt_until = self.post_trade_cooldowns.get(symbol)
+            if pt_until and datetime.now() < pt_until:
+                rem_mins = (pt_until - datetime.now()).total_seconds() / 60.0
+                self.monitor.logger.info(
+                    f"[{symbol}] In post-trade cooldown ({rem_mins:.1f} min remaining). "
+                    "Allowing market structure to form before next entry."
+                )
+                return
+
         # Track Time-in-Market (candles)
         if position_info:
             self.position_candle_count[symbol] = self.position_candle_count.get(symbol, 0) + 1
@@ -972,32 +1173,51 @@ class TradingBot:
             
         action = None # Initialize action
         
-        # Calculate RSI and Bollinger Bands (M5 and M1)
-        current_rsi = 50 # neutral default M5
-        m1_rsi = 50.0 # neutral default M1
+        # Calculate RSI and Bollinger Bands (H1, M15, M5 and M1)
+        current_rsi = 50.0  # neutral default M5
+        m1_rsi = 50.0       # neutral default M1
+        h1_rsi = None       # None indicates missing macro data (fail-closed)
+        m15_rsi = None      # None indicates missing macro data
+        h1_bb_lower = None
+        h1_bb_upper = None
+        h1_ema50 = None
         m1_bb_upper = None
         m1_bb_middle = None
         m1_bb_lower = None
+        m1_atr = 2.0
         
         try:
             from ta.momentum import RSIIndicator
-            from ta.volatility import BollingerBands
+            from ta.volatility import BollingerBands, AverageTrueRange
             if df is not None and not df.empty and len(df) > 14:
-                current_rsi = RSIIndicator(df['Close'], window=14).rsi().iloc[-1]
+                current_rsi = float(RSIIndicator(df['Close'], window=14).rsi().iloc[-1])
             df_m1 = getattr(self, 'm1_data_map', {}).get(symbol)
             if df_m1 is not None and len(df_m1) > 20:
-                m1_rsi = RSIIndicator(df_m1['Close'], window=14).rsi().iloc[-1]
+                m1_rsi = float(RSIIndicator(df_m1['Close'], window=14).rsi().iloc[-1])
                 bb = BollingerBands(df_m1['Close'], window=20, window_dev=2)
-                m1_bb_upper = bb.bollinger_hband().iloc[-1]
-                m1_bb_middle = bb.bollinger_mavg().iloc[-1]
-                m1_bb_lower = bb.bollinger_lband().iloc[-1]
-                from ta.volatility import AverageTrueRange
-                m1_atr = AverageTrueRange(high=df_m1['High'], low=df_m1['Low'], close=df_m1['Close'], window=14).average_true_range().iloc[-1]
+                m1_bb_upper = float(bb.bollinger_hband().iloc[-1])
+                m1_bb_middle = float(bb.bollinger_mavg().iloc[-1])
+                m1_bb_lower = float(bb.bollinger_lband().iloc[-1])
+                m1_atr = float(AverageTrueRange(high=df_m1['High'], low=df_m1['Low'], close=df_m1['Close'], window=14).average_true_range().iloc[-1])
             else:
                 m1_atr = 2.0
+
+            df_h1 = getattr(self, 'h1_data_map', {}).get(symbol)
+            if df_h1 is not None and len(df_h1) > 14:
+                h1_rsi = float(RSIIndicator(df_h1['Close'], window=14).rsi().iloc[-1])
+                if len(df_h1) >= 20:
+                    bb_h1 = BollingerBands(df_h1['Close'], window=20, window_dev=2)
+                    h1_bb_lower = float(bb_h1.bollinger_lband().iloc[-1])
+                    h1_bb_upper = float(bb_h1.bollinger_hband().iloc[-1])
+                if len(df_h1) >= 50:
+                    h1_ema50 = float(df_h1['Close'].ewm(span=50, adjust=False).mean().iloc[-1])
+
+            df_m15 = getattr(self, 'm15_data_map', {}).get(symbol)
+            if df_m15 is not None and len(df_m15) > 14:
+                m15_rsi = float(RSIIndicator(df_m15['Close'], window=14).rsi().iloc[-1])
         except Exception as e:
             m1_atr = 2.0
-            pass
+            self.monitor.logger.warning(f"[{symbol}] Indicator calculation warning: {e}")
                 
         # Determine raw confidence from prediction_input
         raw_confidence = 0.5
@@ -1008,10 +1228,18 @@ class TradingBot:
 
         # ========== CHECK EXITS FIRST (SL, TP, TRAILING, TIME, RSI) ==========
         if position_info and self.market_type != 'iqoption':
-            # 0. Check TIME-IN-MARKET (Minimum Recovery Snipe Exit for Synthetics)
-            if self.position_candle_count.get(symbol, 0) >= 1 and self.market_type == 'synthetics':
-                max_hold = self.config.get('risk', {}).get('max_hold_candles_synthetics', 5)
-                min_recovery = self.config.get('risk', {}).get('min_recovery_points', 20)
+            # 0. Check TIME-IN-MARKET (Minimum Recovery Snipe Exit for BOOM/CRASH)
+            # Step Index is exempt from this — it uses Let It Ride (TP/SL only)
+            if self.position_candle_count.get(symbol, 0) >= 1 and self.market_type == 'synthetics' and "STEP" not in symbol.upper():
+                sym_up_ex = symbol.upper()
+                max_hold = int(self.config.get('risk', {}).get(
+                    'boom_max_hold_candles' if 'BOOM' in sym_up_ex else 'crash_max_hold_candles',
+                    self.config.get('risk', {}).get('max_hold_candles_synthetics', 3)
+                ))
+                min_recovery = float(self.config.get('risk', {}).get(
+                    'boom_min_recovery_points' if 'BOOM' in sym_up_ex else 'crash_min_recovery_points',
+                    self.config.get('risk', {}).get('min_recovery_points', 2.2)
+                ))
                 entry_p = self.entry_prices.get(symbol)
                 is_in_profit = False
                 recovery_points = 0.0
@@ -1033,7 +1261,7 @@ class TradingBot:
                     self.monitor.logger.info(f"[{symbol}] SNIPE CLOSE: {recovery_points:.1f} pts recovery (target: {min_recovery} pts). Taking profit.")
                     action = TradeAction.CLOSE_POSITION
                 else:
-                    self.monitor.logger.info(f"[{symbol}] Holding — Recovery: {recovery_points:.1f}/{min_recovery} pts needed. Candle {self.position_candle_count[symbol]}/{max_hold}.")
+                    self.monitor.logger.info(f"[{symbol}] Holding - Recovery: {recovery_points:.1f}/{min_recovery} pts needed. Candle {self.position_candle_count[symbol]}/{max_hold}.")
                 
             # 0.5 Check INDICATOR DANGER ZONE (RSI & Bollinger Panic Alert)
             if action is None and self.market_type == 'synthetics':
@@ -1083,105 +1311,239 @@ class TradingBot:
                     self.monitor.logger.warning(f"[{symbol}] TRAILING STOP TRIGGERED - Forcing position close")
                     action = TradeAction.CLOSE_POSITION
         
-        # ========== SPIKE SNIPER & STALE RUNWAY BLOCKER ==========
-        if action is None and not position_info:
-            df_m1 = getattr(self, 'm1_data_map', {}).get(symbol)
-            is_synthetic_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
-            
-            if is_synthetic_spike_asset and df_m1 is not None and len(df_m1) >= 5:
-                sym_up = symbol.upper()
-                
-                # FIXED: Dynamic Spike Threshold (at least 10 points, or 3x ATR)
-                spike_threshold = max(10.0, m1_atr * 3.0)
-                
-                # 1. Look for a spike in the last 4 minutes
-                spike_found_min = None
-                for i in range(1, 5):
-                    c_open = df_m1['Open'].iloc[-i]
-                    c_close = df_m1['Close'].iloc[-i]
-                    c_size = c_close - c_open
-                    
-                    if "BOOM" in sym_up and c_size > spike_threshold:
-                        spike_found_min = i
-                        break
-                    elif "CRASH" in sym_up and c_size < -spike_threshold:
-                        spike_found_min = i
-                        break
-                        
-                if spike_found_min is not None:
-                    # 1.5. Measure the "Prior Runway" (distance to the PREVIOUS spike)
-                    previous_spike_min = None
-                    for j in range(spike_found_min + 1, len(df_m1) + 1):
-                        if j > len(df_m1): break
-                        prev_c_open = df_m1['Open'].iloc[-j]
-                        prev_c_close = df_m1['Close'].iloc[-j]
-                        prev_c_size = prev_c_close - prev_c_open
-                        
-                        if "BOOM" in sym_up and prev_c_size > spike_threshold:
-                            previous_spike_min = j
-                            break
-                        elif "CRASH" in sym_up and prev_c_size < -spike_threshold:
-                            previous_spike_min = j
-                            break
-                            
-                    runway_safe = True
-                    if previous_spike_min is not None:
-                        gap = previous_spike_min - spike_found_min
-                        # --- TEMPORARILY DISABLED FOR TESTING ---
-                        # if gap < 35: # User threshold: Needs 5-7 M5 candles (25-35 minutes)
-                        #     runway_safe = False
-                        #     self.monitor.logger.info(f"[{symbol}] Spike found, but previous spike was only {gap}m before it! Uptrend cluster detected. BLOCKING TRADE.")
-                        #     action = TradeAction.DO_NOTHING
+        # ========== BOOM 900 & CRASH 900 BB-COOLDOWN ENGINE (ISOLATED DEMO ENGINE) ==========
+        is_bc900_symbol = (
+            bool(self.config.get('boom_crash_900', {}).get('enabled', False))
+            and symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS
+        )
+        if action is None and not position_info and is_bc900_symbol:
+            df_m1_bc = getattr(self, 'm1_data_map', {}).get(symbol)
+            live_bc_spread = 0.0
+            live_bc_price = current_price
+            use_mt5_bc = bool(self.config.get('brokers', {}).get('mt5', {}).get('enabled', False)) and not isinstance(self.executor, PaperTradingExecutor)
+            if use_mt5_bc:
+                try:
+                    import MetaTrader5 as mt5
+                    mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                    tk = mt5.symbol_info_tick(mapped_sym)
+                    if tk and tk.ask > 0 and tk.bid > 0:
+                        live_bc_spread = float(tk.ask - tk.bid)
+                        live_bc_price = float(tk.bid if "BOOM" in symbol.upper() else tk.ask)
+                except Exception:
+                    pass
 
-                    if runway_safe:
-                        # 2. Spike found and Prior Runway is safe! Check the ANTI-CLUSTER COOLDOWN.
-                        # We demand that the most recent 1-minute candle is a safe, normal tick candle.
-                        c1_open = df_m1['Open'].iloc[-1]
-                        c1_close = df_m1['Close'].iloc[-1]
-                        c1_size = c1_close - c1_open
-                        
-                        cooldown_passed = False
-                        if "BOOM" in sym_up and c1_size < -0.1: # Must be ticking down
-                            cooldown_passed = True
-                        elif "CRASH" in sym_up and c1_size > 0.1: # Must be ticking up
-                            cooldown_passed = True
-                            
-                        if cooldown_passed:
-                            # 3. Check RSI & Bollinger Entry Filters
-                            rsi_entry_safe = False
-                            bb_entry_safe = False
-                            
-                            if m1_bb_middle is not None:
-                                if "BOOM" in sym_up:
-                                    if m1_rsi > 60.0: rsi_entry_safe = True
-                                    if c1_close > m1_bb_middle: bb_entry_safe = True
-                                elif "CRASH" in sym_up:
-                                    if m1_rsi < 40.0: rsi_entry_safe = True
-                                    if c1_close < m1_bb_middle: bb_entry_safe = True
-                                
-                            if rsi_entry_safe and bb_entry_safe:
-                                self.monitor.logger.info(f"[{symbol}] *** SPIKE SNIPER: Spike detected {spike_found_min} min ago. RSI ({m1_rsi:.1f}) shows exhaustion. Cooldown passed! Executing scalp.")
-                                action = TradeAction.GO_SHORT if "BOOM" in sym_up else TradeAction.GO_LONG
-                            else:
-                                self.monitor.logger.info(f"[{symbol}] Spike detected, but RSI ({m1_rsi:.1f}) or Bollinger is not in safe exhaustion zone. Blocking trade.")
-                                action = TradeAction.DO_NOTHING
-                        else:
-                            self.monitor.logger.info(f"[{symbol}] Spike detected {spike_found_min} min ago, but market is still volatile. Waiting for cooldown.")
-                            action = TradeAction.DO_NOTHING
+            bc_sig = self.bc900_strategy.analyze(
+                symbol=symbol,
+                df_m1=df_m1_bc,
+                current_price=live_bc_price,
+                spread=live_bc_spread,
+                df_m5=df,
+            )
+            if bc_sig.signal_type == BC900SignalType.BUY:
+                self.bc900_active_signals[symbol] = bc_sig
+                action = TradeAction.GO_LONG
+                self.monitor.logger.info(
+                    f"[{symbol}] *** BC900 COOLDOWN BUY [{bc_sig.wait_type}]: {bc_sig.reason} | "
+                    f"Entry={bc_sig.entry_price} SL={bc_sig.stop_loss} TP={bc_sig.take_profit}"
+                )
+            elif bc_sig.signal_type == BC900SignalType.SELL:
+                self.bc900_active_signals[symbol] = bc_sig
+                action = TradeAction.GO_SHORT
+                self.monitor.logger.info(
+                    f"[{symbol}] *** BC900 COOLDOWN SELL [{bc_sig.wait_type}]: {bc_sig.reason} | "
+                    f"Entry={bc_sig.entry_price} SL={bc_sig.stop_loss} TP={bc_sig.take_profit}"
+                )
+            else:
+                self.monitor.logger.info(f"[{symbol}] [BC900 Cooldown] {bc_sig.reason}")
+                action = TradeAction.DO_NOTHING
+
+        # ========== SPIKE SNIPER & ANTI-CLUSTER SHIELD (BOOM & CRASH 1000) ==========
+        is_synthetic_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
+        if action is None and not position_info and is_synthetic_spike_asset and not is_bc900_symbol:
+            sym_up = symbol.upper()
+            df_m1 = getattr(self, 'm1_data_map', {}).get(symbol)
+            df_h1 = getattr(self, 'h1_data_map', {}).get(symbol)
+
+            sig = self.boom_crash_strategy.analyze(
+                symbol=symbol,
+                df_m1=df_m1,
+                df_m5=df,
+                df_h1=df_h1,
+                df_m15=getattr(self, 'm15_data_map', {}).get(symbol),
+                current_price=current_price
+            )
+
+            if sig.signal_type == AntiSpikeSignalType.ENTER_SELL:
+                recovery_prob = 0.60
+                if self.spike_classifier is not None and df_m1 is not None and len(df_m1) >= 30:
+                    try:
+                        recovery_prob = self.spike_classifier.predict_recovery(df_m1)
+                    except Exception as e:
+                        self.monitor.logger.warning(f"[{symbol}] ML Classifier evaluation note: {e}")
+
+                gate_threshold = float(self.config.get('risk', {}).get('spike_ml_confidence_threshold', 0.52))
+                if recovery_prob >= gate_threshold:
+                    self.monitor.logger.info(
+                        f"[{symbol}] *** COLD-RUNWAY DRIFT TRIGGERED: {sig.reason} | ML Prob={recovery_prob*100:.1f}%"
+                    )
+                    self.last_spike_peak[symbol] = sig.spike_extreme
+                    action = TradeAction.GO_SHORT
                 else:
-                    # 3. No spike found recently. Runway is stale.
-                    self.monitor.logger.info(f"[{symbol}] Runway is stale (no spike in last 4 min). Blocking AI to wait for the next reset.")
+                    self.monitor.logger.info(
+                        f"[{symbol}] Anti-Spike setup valid, but ML gate rejected: {recovery_prob*100:.1f}% vs {gate_threshold*100:.0f}%. WAITING."
+                    )
                     action = TradeAction.DO_NOTHING
 
-        # ========== STEP INDEX STRATEGY ==========
-        if action is None and not position_info and symbol == "Step Index":
+            elif sig.signal_type == AntiSpikeSignalType.ENTER_BUY:
+                self.monitor.logger.info(
+                    f"[{symbol}] *** COLD-RUNWAY DRIFT TRIGGERED: {sig.reason}"
+                )
+                self.last_spike_peak[symbol] = sig.spike_extreme
+                action = TradeAction.GO_LONG
+
+            else:
+                self.monitor.logger.info(f"[{symbol}] [Cold-Runway Monitor] {sig.reason}")
+                action = TradeAction.DO_NOTHING
+
+        # ========== INSTITUTIONAL STRATEGY SUITE (SMC + BREAK/RETEST + ORDER BLOCKS) ==========
+        is_gold_symbol = symbol.upper() in ["XAUUSD", "GOLD", "XAUUSDMICRO"]
+        if action is None and not position_info and is_gold_symbol:
+            suite_decision = self.institutional_suite.evaluate_live(df, symbol=symbol)
+            if suite_decision:
+                if suite_decision.action == SuiteAction.GO_LONG:
+                    action = TradeAction.GO_LONG
+                    self.xauusd_active_signals[symbol] = suite_decision
+                    self.monitor.logger.info(
+                        f"[{symbol}] *** {suite_decision.confidence_tier} LONG: {suite_decision.reason} | "
+                        f"Entry: ${suite_decision.entry_price:.2f} | SL: ${suite_decision.stop_loss:.2f} | "
+                        f"TP: ${suite_decision.take_profit:.2f} (R:R 1:{suite_decision.risk_reward})"
+                    )
+                elif suite_decision.action == SuiteAction.GO_SHORT:
+                    action = TradeAction.GO_SHORT
+                    self.xauusd_active_signals[symbol] = suite_decision
+                    self.monitor.logger.info(
+                        f"[{symbol}] *** {suite_decision.confidence_tier} SHORT: {suite_decision.reason} | "
+                        f"Entry: ${suite_decision.entry_price:.2f} | SL: ${suite_decision.stop_loss:.2f} | "
+                        f"TP: ${suite_decision.take_profit:.2f} (R:R 1:{suite_decision.risk_reward})"
+                    )
+            else:
+                action = TradeAction.DO_NOTHING
+
+        # ========== 7-PAIR / 12-ENGINE WALK-FORWARD VERIFIED FOREX PORTFOLIO ==========
+        is_forex_portfolio_symbol = (
+            bool(self.config.get('forex_portfolio', {}).get('enabled', False))
+            and symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS
+        )
+        if is_forex_portfolio_symbol and position_info is not None:
+            # Mark closed bars seen while position is open so closing mid-hour never re-enters on a stale bar
+            self.forex_portfolio.mark_bars_evaluated(
+                symbol=symbol,
+                df_h1=getattr(self, 'h1_data_map', {}).get(symbol),
+                df_m30=getattr(self, 'm30_data_map', {}).get(symbol),
+                df_m15=getattr(self, 'm15_data_map', {}).get(symbol),
+            )
+        if action is None and not position_info and is_forex_portfolio_symbol:
+            # 1) Isolated FXBot Daily Loss Shield (Option B: never halts Crash 900)
+            fx_halted, fx_halt_reason = self.forex_portfolio.check_daily_halt()
+            if fx_halted:
+                self.monitor.logger.warning(f"[{symbol}] {fx_halt_reason}")
+                if self.forex_portfolio.should_notify_daily_halt():
+                    self.monitor.alerts.send_alert(
+                        subject="FXBOT DAILY LOSS SHIELD TRIGGERED",
+                        message=fx_halt_reason,
+                        level="WARNING",
+                        tags="shield,warning",
+                    )
+                action = TradeAction.DO_NOTHING
+            # 2) Live High-Impact Economic News Blackout Shield (+/-30m around Red-Folder events)
+            elif hasattr(self, 'news_filter') and self.news_filter.enabled:
+                news_blocked, news_reason, news_ev = self.news_filter.check_blackout(symbol)
+                if news_blocked:
+                    self.monitor.logger.warning(f"[{symbol}] {news_reason}")
+                    if news_ev and self.news_filter.should_notify_event(news_ev):
+                        self.monitor.alerts.send_alert(
+                            subject=f"NEWS SHIELD PAUSED {news_ev['country']} PAIRS",
+                            message=news_reason,
+                            level="WARNING",
+                            tags="newspaper,shield",
+                        )
+                    action = TradeAction.DO_NOTHING
+
+        if action is None and not position_info and is_forex_portfolio_symbol:
+            df_h1_fx = getattr(self, 'h1_data_map', {}).get(symbol)
+            df_m30_fx = getattr(self, 'm30_data_map', {}).get(symbol)
+            df_m15_fx = getattr(self, 'm15_data_map', {}).get(symbol)
+            live_fx_spread = 0.0
+            live_fx_price = current_price
+            use_mt5_fx = bool(self.config.get('brokers', {}).get('mt5', {}).get('enabled', False)) and not isinstance(self.executor, PaperTradingExecutor)
+            if use_mt5_fx:
+                try:
+                    import MetaTrader5 as mt5
+                    mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                    tk = mt5.symbol_info_tick(mapped_sym)
+                    if tk and tk.ask > 0 and tk.bid > 0:
+                        live_fx_spread = float(tk.ask - tk.bid)
+                        live_fx_price = float((tk.ask + tk.bid) / 2.0)
+                except Exception:
+                    pass
+
+            fx_sig = self.forex_portfolio.analyze(
+                symbol=symbol,
+                df_h1=df_h1_fx,
+                df_m15=df_m15_fx,
+                current_price=live_fx_price,
+                spread=live_fx_spread,
+                df_m30=df_m30_fx,
+            )
+            if fx_sig.signal_type == ForexSignalType.BUY:
+                self.forex_active_signals[symbol] = fx_sig
+                action = TradeAction.GO_LONG
+                self.monitor.logger.info(
+                    f"[{symbol}] *** FX PORTFOLIO BUY [{fx_sig.engine_name}]: {fx_sig.reason} | "
+                    f"Entry={fx_sig.entry_price} SL={fx_sig.stop_loss} TP={fx_sig.take_profit} (R:R 1:{fx_sig.risk_reward})"
+                )
+            elif fx_sig.signal_type == ForexSignalType.SELL:
+                self.forex_active_signals[symbol] = fx_sig
+                action = TradeAction.GO_SHORT
+                self.monitor.logger.info(
+                    f"[{symbol}] *** FX PORTFOLIO SELL [{fx_sig.engine_name}]: {fx_sig.reason} | "
+                    f"Entry={fx_sig.entry_price} SL={fx_sig.stop_loss} TP={fx_sig.take_profit} (R:R 1:{fx_sig.risk_reward})"
+                )
+            else:
+                self.monitor.logger.info(f"[{symbol}] [FX Portfolio] {fx_sig.reason}")
+                action = TradeAction.DO_NOTHING
+
+        # ========== DUAL-TIMEFRAME PARABOLIC SAR STRATEGY (1H + 5M CONFLUENCE) ==========
+        forex_keywords = ['EUR', 'GBP', 'USD', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD']
+        is_forex_symbol = (not is_gold_symbol) and any(curr in symbol.upper() for curr in forex_keywords)
+        is_psar_symbol = (not is_gold_symbol) and (
+            (symbol == "Step Index") or 
+            ("BTC" in symbol.upper() and bool(self.config.get('risk', {}).get('btcusd_use_psar', True))) or
+            (is_forex_symbol and bool(self.config.get('risk', {}).get('forex_use_psar', True)))
+        )
+        if action is None and not position_info and is_psar_symbol:
+            df_m5 = df
+            df_h1 = getattr(self, 'h1_data_map', {}).get(symbol)
+            if df_h1 is None or len(df_h1) < 10:
+                use_mt5_fx = bool(self.config.get('brokers', {}).get('mt5', {}).get('enabled', False)) and not isinstance(self.executor, PaperTradingExecutor)
+            if use_mt5_fx:
+                    try:
+                        import MetaTrader5 as mt5
+                        mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                        rates_h1 = mt5.copy_rates_from_pos(mapped_sym, mt5.TIMEFRAME_H1, 0, 50)
+                        if rates_h1 is not None and len(rates_h1) >= 10:
+                            df_h1 = pd.DataFrame(rates_h1)
+                            df_h1.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
+                    except Exception as e:
+                        self.monitor.logger.warning(f"[{symbol}] Failed to fetch live H1 candles for PSAR: {e}")
+
             signal = self.step_index_strategy.analyze(
                 current_rsi=current_rsi,
                 current_price=current_price,
-                bb_middle=m1_bb_upper, # Re-using variables; ideally these are precise M5 BB
-                bb_upper=m1_bb_upper,
-                bb_lower=m1_bb_lower,
-                ml_confidence=raw_confidence
+                df=df_m5,
+                df_h1=df_h1,
+                trend_context=trend_context,
+                symbol=symbol
             )
             if signal == "BUY":
                 action = TradeAction.GO_LONG
@@ -1189,6 +1551,24 @@ class TradingBot:
                 action = TradeAction.GO_SHORT
             else:
                 action = TradeAction.DO_NOTHING
+
+            # Consecutive Loss Breaker Check for Step Index
+            if symbol == "Step Index" and action in [TradeAction.GO_LONG, TradeAction.GO_SHORT]:
+                dir_check = self.directional_cooldowns.get(symbol, {})
+                target_side = 'long' if action == TradeAction.GO_LONG else 'short'
+                if dir_check.get('side') == target_side and dir_check.get('until'):
+                    if datetime.now() < dir_check['until']:
+                        rem_mins = (dir_check['until'] - datetime.now()).total_seconds() / 60.0
+                        self.monitor.logger.warning(
+                            f"[{symbol}] {target_side.upper()} BLOCKED by Consecutive Loss Breaker "
+                            f"({rem_mins:.1f} min remaining on pause). Skipping setup to prevent chop trap."
+                        )
+                        action = TradeAction.DO_NOTHING
+
+        # ========== TOTAL AI LOCKDOWN FOR SPIKE ASSETS ==========
+        # Boom and Crash must NEVER fall through to the generic AI/Ensemble decision!
+        if action is None and not position_info and is_synthetic_spike_asset:
+            action = TradeAction.DO_NOTHING
 
         # ========== GET AI-DRIVEN ACTION (if no exit was triggered) ==========
         if action is None:
@@ -1198,12 +1578,12 @@ class TradingBot:
             else:
                  action = self.strategy.get_decision(prediction_input, position_info, symbol=symbol)
 
-            # --- CRITICAL FIX: Block AI from closing open synthetics positions ---
-            # All exits on synthetics must go through the Profit-Only Snipe, SL/TP, or
-            # RSI Danger Zone. The AI's exit logic (prediction < 0.5) is near-random noise
-            # and was prematurely closing trades before they recovered from the broker spread.
-            if self.market_type == 'synthetics' and position_info is not None and action == TradeAction.CLOSE_POSITION:
-                self.monitor.logger.info(f"[{symbol}] AI suggested premature close — blocked on synthetics. Exits are managed by Snipe/SL/TP only.")
+            # --- CRITICAL FIX: Block AI from prematurely closing open positions ---
+            # All exits must go through TP/SL, Breakeven Trailing, or Parabolic SAR Reversal.
+            # The AI's exit logic (prediction < 0.5) is near-random 1-minute noise
+            # and was prematurely closing trades before they had a chance to ride the wave!
+            if position_info is not None and action == TradeAction.CLOSE_POSITION:
+                self.monitor.logger.info(f"[{symbol}] AI suggested premature close - bypassed. Position will ride the wave to TP/SL or PSAR Reversal.")
                 action = TradeAction.DO_NOTHING
 
             # PREVENT PREMATURE EXITS ON BINARY OPTIONS
@@ -1211,9 +1591,10 @@ class TradingBot:
                 self.monitor.logger.info(f"[{symbol}] AI suggested panic sell, but bypassing to let 5m binary option expire naturally.")
                 action = TradeAction.DO_NOTHING
 
-        # Prevent new trades if daily loss limit is hit
+        # Prevent new trades if daily loss limit is hit (BC900 & FXBot use their own isolated daily shields)
         if action in [TradeAction.GO_LONG, TradeAction.GO_SHORT]:
-            if self.daily_loss_limit > 0 and self.daily_pnl <= -self.daily_loss_limit:
+            is_bc900_entry = symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS
+            if (not is_forex_portfolio_symbol) and (not is_bc900_entry) and self.daily_loss_limit > 0 and self.daily_pnl <= -self.daily_loss_limit:
                 self.trading_halted = True
                 self.monitor.logger.warning(
                     f"DAILY LOSS LIMIT HIT: ${self.daily_pnl:+.2f}. "
@@ -1230,7 +1611,8 @@ class TradingBot:
                     )
                     return
                 
-            # HARD RSI FILTER WITH OVERSOLD RESET LOGIC
+            # HARD RSI FILTER WITH OVERSOLD RESET LOGIC (Exempt Boom/Crash Spike Sniper)
+            is_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
             sym_oversold_lock = getattr(self, 'oversold_lock', {}).get(symbol, False)
             
             if current_rsi < 37.50:
@@ -1240,12 +1622,71 @@ class TradingBot:
                 self.oversold_lock[symbol] = False
                 sym_oversold_lock = False
 
-            if action == TradeAction.GO_LONG and current_rsi > 80:
-                self.monitor.logger.warning(f"[{symbol}] RSI={current_rsi:.1f}. Overbought. Blocking LONG trade despite AI signal.")
+            if action == TradeAction.GO_LONG and current_rsi > 80 and not is_spike_asset and not is_psar_symbol and not is_forex_portfolio_symbol:
+                self.monitor.logger.warning(f"[{symbol}] RSI={current_rsi:.1f}. Overbought. Blocking LONG trade despite signal.")
                 return
-            if action == TradeAction.GO_SHORT and sym_oversold_lock:
-                self.monitor.logger.warning(f"[{symbol}] RSI={current_rsi:.1f}. Danger Zone (RSI < 37.5). TEMPORARILY LIFTED BAN - ALLOWING TRADE TO PROCEED.")
-                # return # <-- TEMPORARILY DISABLED PER USER REQUEST
+            if action == TradeAction.GO_SHORT and sym_oversold_lock and not is_spike_asset and not is_psar_symbol and not is_forex_portfolio_symbol:
+                self.monitor.logger.warning(f"[{symbol}] RSI={current_rsi:.1f}. Danger Zone (RSI < 37.5). Blocking SHORT trade until RSI >= 37.5.")
+                return # RSI SHIELD RE-ENABLED
+
+
+            # HARD CHECK: Enforce Option B shields (max_open_positions=3 + max_per_currency=2) for Forex Portfolio
+            if is_forex_portfolio_symbol:
+                open_fx_set = {
+                    s.upper() for s, p in self.positions.items()
+                    if p is not None and s.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS
+                }
+                # Cross-check live MT5 positions so local state can never under-count open exposure
+                if (hasattr(self.executor, 'login') or getattr(self, 'market_type', '') in ['forex', 'synthetics']) and not isinstance(self.executor, PaperTradingExecutor):
+                    try:
+                        import MetaTrader5 as mt5
+                        all_mt5_pos = mt5.positions_get()
+                        if all_mt5_pos:
+                            for bp in all_mt5_pos:
+                                bs = str(getattr(bp, 'symbol', '')).upper()
+                                if bs in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS:
+                                    open_fx_set.add(bs)
+                    except Exception:
+                        pass
+
+                allowed_fx, limit_reason = self.forex_portfolio.check_portfolio_limits(symbol, sorted(open_fx_set))
+                if not allowed_fx:
+                    self.monitor.logger.warning(
+                        f"[{symbol}] {limit_reason}. Skipping new {action.name} signal."
+                    )
+                    return
+
+            # HARD CHECK: Never enter a new trade if a position is already open for this symbol!
+            if position_info is not None:
+                self.monitor.logger.warning(f"[{symbol}] Position already exists in local state ({position_info.get('side')} {position_info.get('qty')}). Blocking new {action.name} order to prevent duplicate/hedged exposure.")
+                return
+
+            # Direct broker check (MT5) to prevent accidental hedging or state desync
+            if (hasattr(self.executor, 'login') or getattr(self, 'market_type', '') in ['forex', 'synthetics']) and not isinstance(self.executor, PaperTradingExecutor):
+                try:
+                    import MetaTrader5 as mt5
+                    mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                    broker_positions = mt5.positions_get(symbol=mapped_sym)
+                    if broker_positions and len(broker_positions) > 0:
+                        bp = broker_positions[0]
+                        self.monitor.logger.warning(
+                            f"[{symbol}] Broker already has open position (Ticket #{bp.ticket}, {'BUY' if bp.type == 0 else 'SELL'} {bp.volume} @ {bp.price_open}). "
+                            f"Blocking new {action.name} trade to prevent duplicate or hedged positions."
+                        )
+                        # Re-sync local state so it tracks the active position
+                        self.positions[symbol] = {
+                            'qty': bp.volume,
+                            'side': 'long' if bp.type == 0 else 'short',
+                            'order_id': str(bp.ticket),
+                            'sl_price': float(bp.sl) if bp.sl > 0 else None,
+                            'tp_price': float(bp.tp) if bp.tp > 0 else None,
+                            'entry_price': float(bp.price_open),
+                            'entry_time': time.time()
+                        }
+                        self.entry_prices[symbol] = float(bp.price_open)
+                        return
+                except Exception as e:
+                    self.monitor.logger.error(f"Error checking broker positions for {symbol}: {e}")
 
         # ========== EXECUTE TRADE ACTION ==========
         try:
@@ -1274,7 +1715,7 @@ class TradingBot:
                             qty = min(qty, self.daily_loss_limit + self.daily_pnl)
                         sl_price, tp_price = None, None
                     # Use Forex specific ATR calculation
-                    elif self.market_type in ['forex', 'synthetics'] and hasattr(self.risk_manager, 'calculate_forex_position_size') and df is not None:
+                    elif self.market_type in ['forex', 'synthetics', 'dual'] and hasattr(self.risk_manager, 'calculate_forex_position_size') and df is not None:
                         if 'ATR' in df.columns:
                             atr = df['ATR'].iloc[-1]
                         else:
@@ -1285,14 +1726,86 @@ class TradingBot:
                         
                         if symbol == "Step Index":
                             # FIXED: Use safe fixed lot size.
-                            qty = self.config.get('risk', {}).get('step_index_lot_size', 0.20)
-                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "BUY")
+                            qty = float(self.config.get('risk', {}).get('step_index_lot_size', 0.1))
+                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "BUY", symbol=symbol)
+                        elif "BTC" in symbol.upper():
+                            # FIXED: Strict BTC micro-lot size and controlled SL/TP
+                            qty = float(self.config.get('risk', {}).get('btcusd_lot_size', 0.01))
+                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "BUY", symbol=symbol)
+                        elif is_gold_symbol:
+                            active_sig = self.xauusd_active_signals.get(symbol)
+                            if active_sig:
+                                sl_price = active_sig.stop_loss
+                                tp_price = active_sig.take_profit
+                                sl_dist = max(1.0, abs(current_price - sl_price))
+                                qty = self.xauusd_strategy.calculate_lot_size(
+                                    balance=equity,
+                                    risk_pct=0.015,
+                                    stop_loss_dist=sl_dist,
+                                    contract_size=100.0,
+                                    min_lot=0.01,
+                                    lot_step=0.01
+                                )
+                            else:
+                                sl_price = round(current_price - 5.0, 2)
+                                tp_price = round(current_price + 14.0, 2)
+                                qty = 0.01
+                        elif is_forex_symbol:
+                            active_fx = self.forex_active_signals.get(symbol)
+                            if is_forex_portfolio_symbol and active_fx:
+                                qty = float(self.forex_portfolio.lot_size)
+                                live_ask = current_price
+                                live_spr = 0.0
+                                try:
+                                    import MetaTrader5 as mt5
+                                    tk = mt5.symbol_info_tick(self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol)
+                                    if tk and tk.ask > 0:
+                                        live_ask = float(tk.ask)
+                                        live_spr = float(max(0.0, tk.ask - tk.bid))
+                                except Exception:
+                                    pass
+                                digits = 3 if 'JPY' in symbol.upper() else 5
+                                sl_price = round(live_ask - active_fx.sl_distance, digits)
+                                tp_price = round(live_ask + active_fx.tp_distance, digits)
+                                active_fx.be_trigger_price = round(live_ask + active_fx.sl_distance, digits) if active_fx.use_breakeven else None
+                                active_fx.be_lock_price = round(live_ask + live_spr + (0.05 * active_fx.sl_distance), digits) if active_fx.use_breakeven else None
+                            else:
+                                qty = self.risk_manager.calculate_forex_position_size(equity, symbol, atr=atr, confidence=action_confidence)
+                                tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "BUY", symbol=symbol)
+                        elif is_bc900_symbol:
+                            active_bc = self.bc900_active_signals.get(symbol)
+                            qty = float(self.bc900_strategy.lot_size)
+                            if active_bc:
+                                sl_price = active_bc.stop_loss
+                                tp_price = active_bc.take_profit
+                            else:
+                                sl_price = round(current_price - self.bc900_strategy.crash_sl_pts, 3)
+                                tp_price = round(current_price + 6.0, 3)
                         elif self.market_type == 'synthetics':
-                            # FIXED: Boom 1000 fixed lot size to prevent ATR explosion
-                            qty = self.config.get('risk', {}).get('boom_lot_size', 0.20)
-                            exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'long', atr=atr)
-                            sl_price = exit_prices['stop_loss']
-                            tp_price = exit_prices['take_profit']
+                            qty = float(self.config.get('risk', {}).get('crash_lot_size' if 'CRASH' in symbol.upper() else 'boom_lot_size', 0.2))
+                            is_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
+                            if is_spike_asset:
+                                min_rec = float(self.config.get('risk', {}).get('min_recovery_points', 8.0))
+                                boom_sl = float(self.config.get('risk', {}).get('boom_sl_points', 10.0))
+                                live_p = current_price
+                                try:
+                                    import MetaTrader5 as mt5
+                                    mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                                    tick = mt5.symbol_info_tick(mapped_sym)
+                                    if tick:
+                                        live_p = tick.ask
+                                except Exception:
+                                    pass
+                                tp_price = round(live_p + min_rec, 4)
+                                sl_price = round(live_p - boom_sl, 4)
+                                spike_trough = getattr(self, 'last_spike_peak', {}).get(symbol)
+                                if spike_trough and spike_trough < live_p:
+                                    tight_sl = round(spike_trough - 2.0, 4)
+                                    sl_price = max(sl_price, tight_sl)
+                            else:
+                                exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'long', atr=atr)
+                                sl_price = exit_prices['stop_loss']
+                                tp_price = exit_prices['take_profit']
                         else:
                             qty = self.risk_manager.calculate_forex_position_size(equity, symbol, atr=atr, confidence=action_confidence)
                             exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'long', atr=atr)
@@ -1312,17 +1825,37 @@ class TradingBot:
                      qty = 0 # Safety check
 
                 if qty > 0:
-                    order = self.executor.submit_order(symbol, OrderSide.BUY, qty, order_type="market", stop_loss=sl_price, take_profit=tp_price)
+                    active_fx_meta = self.forex_active_signals.get(symbol) if is_forex_portfolio_symbol else None
+                    active_bc_meta = self.bc900_active_signals.get(symbol) if is_bc900_symbol else None
+                    submit_kwargs = {"order_type": "market", "stop_loss": sl_price, "take_profit": tp_price}
+                    if hasattr(self.executor, 'login'):
+                        if active_bc_meta:
+                            submit_kwargs["magic"] = 400900
+                            submit_kwargs["comment"] = f"BC900_{active_bc_meta.wait_type}"
+                        else:
+                            submit_kwargs["magic"] = 400100
+                            submit_kwargs["comment"] = f"FXBot_{symbol}_{active_fx_meta.timeframe}" if active_fx_meta else f"FXBot_{symbol}"
+                    order = self.executor.submit_order(symbol, OrderSide.BUY, qty, **submit_kwargs)
                     if order and order.status == OrderStatus.FILLED:
+                        actual_entry = getattr(order, 'filled_price', None) or current_price
                         # Update position state with exit prices
                         self.positions[symbol] = {
                             'qty': qty, 
                             'side': 'long',
                             'sl_price': sl_price,
                             'tp_price': tp_price,
-                            'order_id': order.id
+                            'order_id': order.id,
+                            'entry_time': time.time(),
+                            'entry_price': actual_entry,
+                            'use_be': active_fx_meta.use_breakeven if active_fx_meta else (False if active_bc_meta else True),
+                            'be_trigger_price': active_fx_meta.be_trigger_price if active_fx_meta else None,
+                            'be_lock_price': active_fx_meta.be_lock_price if active_fx_meta else None,
+                            'engine_name': active_fx_meta.engine_name if active_fx_meta else (f"BC900_{active_bc_meta.wait_type}" if active_bc_meta else None),
+                            'is_bc900': bool(active_bc_meta),
+                            'hold_candles': active_bc_meta.hold_candles if active_bc_meta else None,
+                            'hold_minutes': active_bc_meta.hold_minutes if active_bc_meta else None,
                         }
-                        self.entry_prices[symbol] = current_price
+                        self.entry_prices[symbol] = actual_entry
                         
                         if self.market_type == 'iqoption':
                             self.pending_binary_orders[order.id] = {'symbol': symbol, 'qty': qty, 'timestamp': time.time()}
@@ -1330,20 +1863,32 @@ class TradingBot:
                             # Register with risk manager for trailing stop
                             self.risk_manager.register_position(symbol, current_price, qty, 'long', stop_loss_price=sl_price)
                         
+                        if active_bc_meta:
+                            eng_tag = f"BC900 [{active_bc_meta.wait_type} | Hold {active_bc_meta.hold_candles}c]"
+                            d_fmt = 3
+                        elif active_fx_meta:
+                            eng_tag = f"FXBot [{active_fx_meta.engine_name}]"
+                            d_fmt = 3 if 'JPY' in symbol.upper() else 5
+                        else:
+                            eng_tag = "AI_ENTRY"
+                            d_fmt = 4
+                        trade_notes = f"{eng_tag} | SL: {sl_price:.{d_fmt}f}, TP: {tp_price:.{d_fmt}f}" if (sl_price and tp_price) else eng_tag
                         trade_record = TradeRecord(
                             timestamp=datetime.now().isoformat(),
                             symbol=symbol,
                             side='BUY',
                             quantity=qty,
-                            price=current_price,
+                            price=actual_entry,
                             order_id=order.id,
-                            notes=f"AI_ENTRY | SL: {sl_price:.4f}, TP: {tp_price:.4f}" if sl_price else "AI_ENTRY"
+                            notes=trade_notes
                         )
                         self.monitor.log_trade(trade_record)
                     elif order and order.status == OrderStatus.REJECTED:
-                        self.monitor.logger.error(f"Order rejected for {symbol}. Possible suspension. Triggering rotation.")
                         if self.market_type == 'iqoption':
+                            self.monitor.logger.error(f"Order rejected for {symbol}. Possible suspension. Triggering rotation.")
                             self.rotate_symbol(symbol)
+                        else:
+                            self.monitor.logger.error(f"[{symbol}] Order rejected by broker. Check MT5 error message above.")
 
             elif action == TradeAction.GO_SHORT:
                 self.monitor.logger.info(f"GO SHORT Signal for {symbol} at {current_price}")
@@ -1370,7 +1915,7 @@ class TradingBot:
                             qty = min(qty, self.daily_loss_limit + self.daily_pnl)
                         sl_price, tp_price = None, None
                     # Use Forex specific ATR calculation
-                    elif self.market_type in ['forex', 'synthetics'] and hasattr(self.risk_manager, 'calculate_forex_position_size') and df is not None:
+                    elif self.market_type in ['forex', 'synthetics', 'dual'] and hasattr(self.risk_manager, 'calculate_forex_position_size') and df is not None:
                         if 'ATR' in df.columns:
                             atr = df['ATR'].iloc[-1]
                         else:
@@ -1381,14 +1926,86 @@ class TradingBot:
                         
                         if symbol == "Step Index":
                             # FIXED: Use safe fixed lot size.
-                            qty = self.config.get('risk', {}).get('step_index_lot_size', 0.20)
-                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "SELL")
+                            qty = float(self.config.get('risk', {}).get('step_index_lot_size', 0.1))
+                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "SELL", symbol=symbol)
+                        elif "BTC" in symbol.upper():
+                            # FIXED: Strict BTC micro-lot size and controlled SL/TP
+                            qty = float(self.config.get('risk', {}).get('btcusd_lot_size', 0.01))
+                            tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "SELL", symbol=symbol)
+                        elif is_gold_symbol:
+                            active_sig = self.xauusd_active_signals.get(symbol)
+                            if active_sig:
+                                sl_price = active_sig.stop_loss
+                                tp_price = active_sig.take_profit
+                                sl_dist = max(1.0, abs(current_price - sl_price))
+                                qty = self.xauusd_strategy.calculate_lot_size(
+                                    balance=equity,
+                                    risk_pct=0.015,
+                                    stop_loss_dist=sl_dist,
+                                    contract_size=100.0,
+                                    min_lot=0.01,
+                                    lot_step=0.01
+                                )
+                            else:
+                                sl_price = round(current_price + 5.0, 2)
+                                tp_price = round(current_price - 14.0, 2)
+                                qty = 0.01
+                        elif is_forex_symbol:
+                            active_fx = self.forex_active_signals.get(symbol)
+                            if is_forex_portfolio_symbol and active_fx:
+                                qty = float(self.forex_portfolio.lot_size)
+                                live_bid = current_price
+                                live_spr = 0.0
+                                try:
+                                    import MetaTrader5 as mt5
+                                    tk = mt5.symbol_info_tick(self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol)
+                                    if tk and tk.bid > 0:
+                                        live_bid = float(tk.bid)
+                                        live_spr = float(max(0.0, tk.ask - tk.bid))
+                                except Exception:
+                                    pass
+                                digits = 3 if 'JPY' in symbol.upper() else 5
+                                sl_price = round(live_bid + active_fx.sl_distance, digits)
+                                tp_price = round(live_bid - active_fx.tp_distance, digits)
+                                active_fx.be_trigger_price = round(live_bid - active_fx.sl_distance, digits) if active_fx.use_breakeven else None
+                                active_fx.be_lock_price = round(live_bid - live_spr - (0.05 * active_fx.sl_distance), digits) if active_fx.use_breakeven else None
+                            else:
+                                qty = self.risk_manager.calculate_forex_position_size(equity, symbol, atr=atr, confidence=action_confidence)
+                                tp_price, sl_price = self.step_index_strategy.get_exit_levels(current_price, "SELL", symbol=symbol)
+                        elif is_bc900_symbol:
+                            active_bc = self.bc900_active_signals.get(symbol)
+                            qty = float(self.bc900_strategy.lot_size)
+                            if active_bc:
+                                sl_price = active_bc.stop_loss
+                                tp_price = active_bc.take_profit
+                            else:
+                                sl_price = round(current_price + self.bc900_strategy.boom_sl_pts, 3)
+                                tp_price = round(current_price - 4.0, 3)
                         elif self.market_type == 'synthetics':
-                            # FIXED: Boom 1000 fixed lot size to prevent ATR explosion
-                            qty = self.config.get('risk', {}).get('boom_lot_size', 0.20)
-                            exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'short', atr=atr)
-                            sl_price = exit_prices['stop_loss']
-                            tp_price = exit_prices['take_profit']
+                            qty = float(self.config.get('risk', {}).get('crash_lot_size' if 'CRASH' in symbol.upper() else 'boom_lot_size', 0.2))
+                            is_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
+                            if is_spike_asset:
+                                min_rec = float(self.config.get('risk', {}).get('min_recovery_points', 8.0))
+                                boom_sl = float(self.config.get('risk', {}).get('boom_sl_points', 10.0))
+                                live_p = current_price
+                                try:
+                                    import MetaTrader5 as mt5
+                                    mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                                    tick = mt5.symbol_info_tick(mapped_sym)
+                                    if tick:
+                                        live_p = tick.bid # SELL fills at Bid
+                                except Exception:
+                                    pass
+                                tp_price = round(live_p - min_rec, 4)
+                                sl_price = round(live_p + boom_sl, 4)
+                                spike_peak = getattr(self, 'last_spike_peak', {}).get(symbol)
+                                if spike_peak and spike_peak > live_p:
+                                    tight_sl = round(spike_peak + 2.0, 4)
+                                    sl_price = min(sl_price, tight_sl)
+                            else:
+                                exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'short', atr=atr)
+                                sl_price = exit_prices['stop_loss']
+                                tp_price = exit_prices['take_profit']
                         else:
                             qty = self.risk_manager.calculate_forex_position_size(equity, symbol, atr=atr, confidence=action_confidence)
                             exit_prices = self.risk_manager.get_forex_exit_prices(current_price, symbol, 'short', atr=atr)
@@ -1408,36 +2025,68 @@ class TradingBot:
                      qty = 0
 
                 if qty > 0:
-                    order = self.executor.submit_order(symbol, OrderSide.SELL, qty, order_type="market", stop_loss=sl_price, take_profit=tp_price)
+                    active_fx_meta = self.forex_active_signals.get(symbol) if is_forex_portfolio_symbol else None
+                    active_bc_meta = self.bc900_active_signals.get(symbol) if is_bc900_symbol else None
+                    submit_kwargs = {"order_type": "market", "stop_loss": sl_price, "take_profit": tp_price}
+                    if hasattr(self.executor, 'login'):
+                        if active_bc_meta:
+                            submit_kwargs["magic"] = 400900
+                            submit_kwargs["comment"] = f"BC900_{active_bc_meta.wait_type}"
+                        else:
+                            submit_kwargs["magic"] = 400100
+                            submit_kwargs["comment"] = f"FXBot_{symbol}_{active_fx_meta.timeframe}" if active_fx_meta else f"FXBot_{symbol}"
+                    order = self.executor.submit_order(symbol, OrderSide.SELL, qty, **submit_kwargs)
                     if order and order.status == OrderStatus.FILLED:
+                        actual_entry = getattr(order, 'filled_price', None) or current_price
                         self.positions[symbol] = {
                             'qty': qty, 
                             'side': 'short',
                             'sl_price': sl_price,
                             'tp_price': tp_price,
-                            'order_id': order.id
+                            'order_id': order.id,
+                            'entry_time': time.time(),
+                            'entry_price': actual_entry,
+                            'use_be': active_fx_meta.use_breakeven if active_fx_meta else (False if active_bc_meta else True),
+                            'be_trigger_price': active_fx_meta.be_trigger_price if active_fx_meta else None,
+                            'be_lock_price': active_fx_meta.be_lock_price if active_fx_meta else None,
+                            'engine_name': active_fx_meta.engine_name if active_fx_meta else (f"BC900_{active_bc_meta.wait_type}" if active_bc_meta else None),
+                            'is_bc900': bool(active_bc_meta),
+                            'hold_candles': active_bc_meta.hold_candles if active_bc_meta else None,
+                            'hold_minutes': active_bc_meta.hold_minutes if active_bc_meta else None,
                         }
-                        self.entry_prices[symbol] = current_price
+                        self.entry_prices[symbol] = actual_entry
                         
                         if self.market_type == 'iqoption':
                             self.pending_binary_orders[order.id] = {'symbol': symbol, 'qty': qty, 'timestamp': time.time()}
                         else:
                             self.risk_manager.register_position(symbol, current_price, qty, 'short', stop_loss_price=sl_price)
                         
+                        if active_bc_meta:
+                            eng_tag = f"BC900 [{active_bc_meta.wait_type} | Hold {active_bc_meta.hold_candles}c]"
+                            d_fmt = 3
+                        elif active_fx_meta:
+                            eng_tag = f"FXBot [{active_fx_meta.engine_name}]"
+                            d_fmt = 3 if 'JPY' in symbol.upper() else 5
+                        else:
+                            eng_tag = "AI_ENTRY"
+                            d_fmt = 4
+                        trade_notes = f"{eng_tag} | SL: {sl_price:.{d_fmt}f}, TP: {tp_price:.{d_fmt}f}" if (sl_price and tp_price) else eng_tag
                         trade_record = TradeRecord(
                             timestamp=datetime.now().isoformat(),
                             symbol=symbol,
                             side='SELL',
                             quantity=qty,
-                            price=current_price,
+                            price=actual_entry,
                             order_id=order.id,
-                            notes=f"AI_ENTRY | SL: {sl_price:.4f}, TP: {tp_price:.4f}" if sl_price else "AI_ENTRY"
+                            notes=trade_notes
                         )
                         self.monitor.log_trade(trade_record)
                     elif order and order.status == OrderStatus.REJECTED:
-                        self.monitor.logger.error(f"Order rejected for {symbol}. Possible suspension. Triggering rotation.")
                         if self.market_type == 'iqoption':
+                            self.monitor.logger.error(f"Order rejected for {symbol}. Possible suspension. Triggering rotation.")
                             self.rotate_symbol(symbol)
+                        else:
+                            self.monitor.logger.error(f"[{symbol}] Order rejected by broker. Check MT5 error message above.")
 
             elif action == TradeAction.CLOSE_POSITION:
                 if position_info:
@@ -1466,12 +2115,17 @@ class TradingBot:
                         
                         # Use kwargs to pass position_id to executor if it supports it
                         order = None
-                        if hasattr(self.executor, 'close_position') and self.market_type in ['forex', 'synthetics']:
+                        is_paper = isinstance(self.executor, PaperTradingExecutor)
+                        if hasattr(self.executor, 'close_position') and (self.market_type in ['forex', 'synthetics', 'dual'] or is_paper):
+                            if is_paper and hasattr(self.executor, 'set_price'):
+                                self.executor.set_price(symbol, current_price)
                             success = self.executor.close_position(symbol, position_info.get('order_id'))
                             if success:
                                 order = Order(id=str(position_info.get('order_id')), symbol=symbol, side=close_side, quantity=qty, order_type="market", status=OrderStatus.FILLED, filled_price=current_price)
-                        
-                        if not order:
+                            else:
+                                broker_name = "Paper Trading" if is_paper else "MT5"
+                                self.monitor.logger.error(f"[{symbol}] Failed to close position #{position_info.get('order_id')} on {broker_name}. NOT submitting reverse order (hedging prevention).")
+                        elif self.market_type not in ['forex', 'synthetics', 'dual']:
                             order = self.executor.submit_order(symbol, close_side, qty, order_type="market")
                     
                     if order and order.status == OrderStatus.FILLED:
@@ -1483,6 +2137,9 @@ class TradingBot:
                             bg_pnl = (entry - current_price) * qty
                         
                         self.daily_pnl += bg_pnl
+                        
+                        # Apply post-trade protections (cooldown + consecutive loss breaker)
+                        self._handle_post_trade_protections(symbol, position_info.get('side'), bg_pnl)
                         
                         trade_record = TradeRecord(
                             timestamp=datetime.now().isoformat(),
@@ -1517,12 +2174,29 @@ class TradingBot:
             pos_list = []
             for sym, pos in self.positions.items():
                 if pos:
+                    entry_p = self.entry_prices.get(sym, 0) or 0
+                    current_p = None
+                    if self.websocket_client and self.websocket_client.is_connected():
+                        current_p = self.websocket_client.get_latest_price(sym)
+                    if not current_p and hasattr(self.executor, 'current_prices'):
+                        current_p = self.executor.current_prices.get(sym)
+                    if not current_p:
+                        current_p = entry_p
+
+                    if pos.get('side') == 'long':
+                        upl = (current_p - entry_p) * pos['qty'] if (current_p and entry_p) else 0.0
+                    else:
+                        upl = (entry_p - current_p) * pos['qty'] if (current_p and entry_p) else 0.0
+
                     pos_list.append({
                         "symbol": sym,
                         "qty": pos['qty'],
                         "side": pos['side'],
-                        "entry_price": self.entry_prices.get(sym, 0),
-                        "unrealized_pl": (account.get(sym, {}).get('price', 0) - self.entry_prices.get(sym, 0)) * pos['qty'] if self.entry_prices.get(sym) else 0
+                        "order_id": pos.get('order_id', 'PAPER-1'),
+                        "sl_price": pos.get('sl_price'),
+                        "tp_price": pos.get('tp_price'),
+                        "entry_price": entry_p,
+                        "unrealized_pl": round(upl, 2)
                     })
 
             # Read recent logs
@@ -1559,11 +2233,144 @@ class TradingBot:
             
         except Exception as e:
             self.monitor.logger.error(f"Error saving state: {e}")
+
+    def _handle_post_trade_protections(self, symbol: str, side: str, pnl: float):
+        """
+        Anti-Chop and Overtrading Guard:
+        1. Universal Post-Trade Cooldown: Pauses new entries on this symbol for X minutes (default 5m)
+        2. Consecutive Loss Breaker: If symbol takes 2 consecutive losses on the same side,
+           pauses THAT side for 15 minutes.
+        """
+        now = datetime.now()
+        side_norm = side.lower() if side else 'unknown'
+        
+        # 1. Asymmetric Post-Trade Cooldown (Step Index & Synthetics)
+        # Tiered based on market structure:
+        # - Big Win (>= $2.50): 10 minutes (allow post-extension consolidation to settle)
+        # - Stop Loss (< -$0.50): 10 minutes (allow counter-trend momentum to exhaust)
+        # - Scratch/Micro-Move (-$0.50 to $2.50): 5 minutes (price was just testing levels)
+        cooldown_win_mins = float(self.config.get('risk', {}).get('step_index_cooldown_win_minutes', 10.0))
+        cooldown_loss_mins = float(self.config.get('risk', {}).get('step_index_cooldown_loss_minutes', 10.0))
+        cooldown_scratch_mins = float(self.config.get('risk', {}).get('step_index_cooldown_scratch_minutes', 5.0))
+
+        if pnl >= 2.50:
+            pt_cooldown_mins = cooldown_win_mins
+            cooldown_desc = "Big Win (Post-Run Exhaustion Buffer)"
+        elif pnl < -0.50:
+            pt_cooldown_mins = cooldown_loss_mins
+            cooldown_desc = "Stop-Out (Counter-Momentum Exhaustion Guard)"
+        else:
+            pt_cooldown_mins = cooldown_scratch_mins
+            cooldown_desc = "Scratch/Micro-Move Buffer"
+
+        if "STEP" in symbol.upper() or self.market_type in ['synthetics', 'dual']:
+            self.post_trade_cooldowns[symbol] = now + timedelta(minutes=pt_cooldown_mins)
+            self.monitor.logger.info(
+                f"[{symbol}] Position closed (PnL: ${pnl:.2f}). Activating {pt_cooldown_mins:.0f}-min {cooldown_desc} cooldown."
+            )
+
+        # 2. Consecutive Loss Breaker (Anti-Chop Guard)
+        if pnl < -0.10: # Significant loss (not a scratch or breakeven)
+            loss_info = self.consecutive_losses.get(symbol, {'side': None, 'count': 0})
+            if loss_info.get('side') == side_norm:
+                loss_info['count'] += 1
+            else:
+                loss_info['side'] = side_norm
+                loss_info['count'] = 1
+            self.consecutive_losses[symbol] = loss_info
+            
+            max_losses = int(self.config.get('risk', {}).get('step_index_max_consecutive_losses', 2))
+            loss_cd_mins = float(self.config.get('risk', {}).get('step_index_consecutive_loss_cooldown_minutes', 15.0))
+            
+            if loss_info['count'] >= max_losses:
+                self.directional_cooldowns[symbol] = {
+                    'side': side_norm,
+                    'until': now + timedelta(minutes=loss_cd_mins)
+                }
+                self.monitor.logger.warning(
+                    f"[{symbol}] CONSECUTIVE LOSS BREAKER TRIGGERED! {loss_info['count']} consecutive {side_norm.upper()} losses. "
+                    f"Locking out {side_norm.upper()} trades for {loss_cd_mins:.0f} minutes to avoid chop trap."
+                )
+            else:
+                self.monitor.logger.info(
+                    f"[{symbol}] Recorded {loss_info['count']}/{max_losses} consecutive {side_norm.upper()} loss."
+                )
+        elif pnl >= 0.20:
+            # Clean profitable trade: reset consecutive loss streak
+            if symbol in self.consecutive_losses:
+                self.consecutive_losses[symbol] = {'side': None, 'count': 0}
+
+        # Persist cooldowns so restarts do not clear active protections
+        self._save_cooldowns()
+
+    def _save_cooldowns(self):
+        try:
+            state_dir = 'state'
+            os.makedirs(state_dir, exist_ok=True)
+            data = {
+                "post_trade_cooldowns": {
+                    s: dt.isoformat() if dt else None for s, dt in self.post_trade_cooldowns.items()
+                },
+                "post_loss_cooldowns": {
+                    s: dt.isoformat() if dt else None for s, dt in self.post_loss_cooldowns.items()
+                },
+                "consecutive_losses": self.consecutive_losses,
+                "directional_cooldowns": {
+                    s: {
+                        'side': val.get('side'),
+                        'until': val.get('until').isoformat() if val.get('until') else None
+                    } for s, val in self.directional_cooldowns.items()
+                }
+            }
+            with open(os.path.join(state_dir, 'cooldowns.json'), 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            self.monitor.logger.error(f"Error saving cooldowns: {e}")
+
+    def _load_cooldowns(self):
+        try:
+            filepath = os.path.join('state', 'cooldowns.json')
+            if not os.path.exists(filepath):
+                return
+            with open(filepath, 'r') as f:
+                data = json.load(f)
+            now = datetime.now()
+            
+            # Post trade cooldowns
+            for s, dt_str in data.get('post_trade_cooldowns', {}).items():
+                if dt_str and s in self.post_trade_cooldowns:
+                    dt = datetime.fromisoformat(dt_str)
+                    if dt > now:
+                        self.post_trade_cooldowns[s] = dt
+            
+            # Post loss cooldowns
+            for s, dt_str in data.get('post_loss_cooldowns', {}).items():
+                if dt_str and s in self.post_loss_cooldowns:
+                    dt = datetime.fromisoformat(dt_str)
+                    if dt > now:
+                        self.post_loss_cooldowns[s] = dt
+
+            # Consecutive losses
+            for s, val in data.get('consecutive_losses', {}).items():
+                if isinstance(val, dict) and s in self.consecutive_losses:
+                    self.consecutive_losses[s] = val
+
+            # Directional cooldowns
+            for s, val in data.get('directional_cooldowns', {}).items():
+                if isinstance(val, dict) and val.get('until') and s in self.directional_cooldowns:
+                    dt = datetime.fromisoformat(val['until'])
+                    if dt > now:
+                        self.directional_cooldowns[s] = {'side': val.get('side'), 'until': dt}
+            
+            self.monitor.logger.info("Persisted cooldowns and loss breaker state loaded successfully.")
+        except Exception as e:
+            self.monitor.logger.error(f"Error loading cooldowns: {e}")
+
     def check_exits(self):
         """
         Lightweight check running every second.
-        Safely monitors Stop-Loss and Take-Profit using real-time WebSocket prices.
-        And GLOBAL DRAWDOWN (Equity Guard).
+        Monitors Stop-Loss, Take-Profit, Snipe Recovery, and 5-min timeout in real time.
+        Works via WebSocket or direct MT5 tick polling.
         """
         try:
             # Only check if we have active positions
@@ -1571,48 +2378,423 @@ class TradingBot:
             if not active_symbols:
                 return
 
-            # Use WebSocket for real-time prices if available, else skip (will be checked in main cycle)
-            if not self.websocket_client or not self.websocket_client.is_connected():
+            use_mt5 = False
+            try:
+                import MetaTrader5 as mt5
+                use_mt5 = hasattr(self.executor, 'login') or getattr(self, 'market_type', '') in ['forex', 'synthetics']
+            except ImportError:
+                use_mt5 = False
+
+            has_ws = bool(self.websocket_client and self.websocket_client.is_connected())
+            if not has_ws and not use_mt5:
                 return
             
             for symbol in active_symbols:
                 try:
                     position_info = self.positions[symbol]
+                    order_id = position_info.get('order_id')
+                    position_side = position_info.get('side', 'short')
                     
-                    # Get real-time price from WebSocket
-                    current_price = self.websocket_client.get_latest_price(symbol)
+                    # 1. If using MT5, check if the position was ALREADY closed by MT5's server-side TP or SL
+                    if use_mt5 and not isinstance(self.executor, PaperTradingExecutor) and order_id and str(order_id).isdigit():
+                        try:
+                            ticket = int(order_id)
+                            mt5_pos = mt5.positions_get(ticket=ticket)
+                            if not mt5_pos or len(mt5_pos) == 0:
+                                # Position was closed by MT5 server (Take Profit or Stop Loss executed!)
+                                from_t = datetime.now() - timedelta(minutes=20)
+                                to_t = datetime.now() + timedelta(minutes=2)
+                                deals = mt5.history_deals_get(from_t, to_t)
+                                pnl = 0.0
+                                close_p = position_info.get('entry_price', 0)
+                                if deals:
+                                    for d in reversed(deals):
+                                        if d.position_id == ticket and d.entry == 1:
+                                            pnl = float(d.profit) + float(getattr(d, 'swap', 0.0)) + float(getattr(d, 'commission', 0.0))
+                                            close_p = float(d.price)
+                                            break
+                                self.monitor.logger.info(f"[{symbol}] MT5 Server-side TP/SL filled! Net PnL: ${pnl:.2f}")
+                                if symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS:
+                                    self.bc900_strategy.record_pnl(pnl)
+                                    self.monitor.logger.info(f"[{symbol}] BC900 Isolated Daily PnL: ${self.bc900_strategy.daily_pnl:+.2f}")
+                                elif symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS:
+                                    self.forex_portfolio.record_pnl(pnl)
+                                    self.monitor.logger.info(
+                                        f"[{symbol}] FXBot Isolated Daily PnL: ${self.forex_portfolio.daily_pnl:+.2f} "
+                                        f"(Daily Loss Limit: -${self.forex_portfolio.daily_loss_limit:.2f})"
+                                    )
+                                    if self.forex_portfolio.should_notify_daily_halt():
+                                        _, halt_msg = self.forex_portfolio.check_daily_halt()
+                                        self.monitor.alerts.send_alert(
+                                            subject="FXBOT DAILY LOSS SHIELD TRIGGERED",
+                                            message=halt_msg,
+                                            level="WARNING",
+                                            tags="shield,warning",
+                                        )
+                                else:
+                                    if pnl < 0 and ("BOOM" in symbol.upper() or "CRASH" in symbol.upper()):
+                                        cd_mins = float(self.config.get('risk', {}).get('post_loss_cooldown_minutes', 10.0))
+                                        self.post_loss_cooldowns[symbol] = datetime.now() + timedelta(minutes=cd_mins)
+                                        self.monitor.logger.warning(
+                                            f"[{symbol}] Loss recorded (${pnl:.2f}). Activating {cd_mins:.0f}-minute post-loss cooldown to avoid double spikes."
+                                        )
+                                    self.daily_pnl += pnl
+                                self._handle_post_trade_protections(symbol, position_side, pnl)
+                                trade_record = TradeRecord(
+                                    timestamp=datetime.now().isoformat(),
+                                    symbol=symbol,
+                                    side='CLOSE',
+                                    quantity=position_info['qty'],
+                                    price=close_p,
+                                    order_id=str(ticket),
+                                    pnl=pnl,
+                                    notes=f"MT5 Server TP/SL Filled: PnL=${pnl:.2f}"
+                                )
+                                self.monitor.log_trade(trade_record)
+                                self.retrainer.record_result(symbol, pnl)
+                                self.positions[symbol] = None
+                                self.entry_prices[symbol] = 0
+                                self.risk_manager.close_position(symbol, close_p)
+                                if symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS:
+                                    self.forex_portfolio.mark_bars_evaluated(
+                                        symbol=symbol,
+                                        df_h1=getattr(self, 'h1_data_map', {}).get(symbol),
+                                        df_m30=getattr(self, 'm30_data_map', {}).get(symbol),
+                                        df_m15=getattr(self, 'm15_data_map', {}).get(symbol),
+                                    )
+                                continue
+                        except Exception as e:
+                            self.monitor.logger.error(f"Error checking MT5 position status for {symbol}: {e}")
+                    
+                    # 2. Get real-time exit price (Ask for short close, Bid for long close)
+                    current_price = None
+                    if has_ws:
+                        current_price = self.websocket_client.get_latest_price(symbol)
+                    elif use_mt5:
+                        mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                        tick = mt5.symbol_info_tick(mapped_sym)
+                        if tick:
+                            # To exit a SHORT, we must BUY at Ask. To exit a LONG, we SELL at Bid.
+                            current_price = tick.ask if position_info['side'] == 'short' else tick.bid
+                    
                     if current_price is None:
-                        continue  # No price data yet
+                        continue
                     
-                    # Check SL/TP thresholds
+                    # 3. Check exit conditions
                     sl_price = position_info.get('sl_price')
                     tp_price = position_info.get('tp_price')
                     position_side = position_info['side']
+                    entry_p = self.entry_prices.get(symbol) or position_info.get('entry_price', current_price)
+                    is_spike_asset = ("BOOM" in symbol.upper() or "CRASH" in symbol.upper())
                     
                     should_close = False
                     exit_reason = ""
                     
-                    if position_side == 'long':
-                        if sl_price and current_price <= sl_price:
+                    is_bc900_pos = symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS
+                    if is_bc900_pos:
+                        raw_et = position_info.get('entry_time')
+                        if isinstance(raw_et, (int, float)):
+                            elapsed_secs = time.time() - raw_et
+                        elif isinstance(raw_et, str):
+                            try:
+                                elapsed_secs = (datetime.now() - datetime.fromisoformat(raw_et)).total_seconds()
+                            except Exception:
+                                elapsed_secs = 0.0
+                        else:
+                            elapsed_secs = 0.0
+                        hold_c = int(position_info.get('hold_candles') or self.bc900_strategy.hold_candles)
+                        hold_mins = int(position_info.get('hold_minutes') or (hold_c * self.bc900_strategy.bar_minutes))
+                        net_pts = (entry_p - current_price) if position_side == 'short' else (current_price - entry_p)
+                        if sl_price and ((position_side == 'short' and current_price >= sl_price) or (position_side == 'long' and current_price <= sl_price)):
                             should_close = True
-                            exit_reason = f"STOP-LOSS HIT @ {current_price:.4f} (SL: {sl_price:.4f})"
-                        elif tp_price and current_price >= tp_price:
+                            exit_reason = f"BC900 STOP-LOSS HIT @ {current_price:.3f} (Net: {net_pts:+.2f} pts)"
+                        elif elapsed_secs >= (hold_mins * 60 - 2):
                             should_close = True
-                            exit_reason = f"TAKE-PROFIT HIT @ {current_price:.4f} (TP: {tp_price:.4f})"
-                    else:  # short
-                        if sl_price and current_price >= sl_price:
+                            exit_reason = f"BC900 TIMED EXIT ({hold_c} {self.bc900_strategy.timeframe} / {int(elapsed_secs)}s): Banking {net_pts:+.2f} net pts"
+                    elif is_spike_asset:
+                        raw_et = position_info.get('entry_time')
+                        if isinstance(raw_et, (int, float)):
+                            elapsed_secs = time.time() - raw_et
+                        elif isinstance(raw_et, str):
+                            try:
+                                elapsed_secs = (datetime.now() - datetime.fromisoformat(raw_et)).total_seconds()
+                            except Exception:
+                                elapsed_secs = 0.0
+                        else:
+                            elapsed_secs = 0.0
+                        held_c = self.position_candle_count.get(symbol, 0)
+                        gross_rec = (entry_p - current_price) if position_side == 'short' else (current_price - entry_p)
+
+                        # --- Pillar 5+: 1-Candle Instant Break-Even Shield (95%+ Capital Defense) ---
+                        be_trigger = float(self.config.get('risk', {}).get('boom_be_trigger_points', 1.0))
+                        be_lock = float(self.config.get('risk', {}).get('boom_be_lock_points', 0.1))
+                        is_be_locked = position_info.get('be_set', False)
+
+                        if gross_rec >= be_trigger and not is_be_locked:
+                            new_sl = round(entry_p - be_lock, 2) if position_side == 'short' else round(entry_p + be_lock, 2)
+                            order_id = position_info.get('order_id')
+                            if hasattr(self.executor, 'modify_position') and order_id:
+                                try:
+                                    self.executor.modify_position(symbol, order_id, new_sl)
+                                except Exception as e:
+                                    self.monitor.logger.warning(f"[{symbol}] Broker modify SL note: {e}")
+                            position_info['sl_price'] = new_sl
+                            sl_price = new_sl
+                            position_info['be_set'] = True
+                            self.monitor.logger.info(
+                                f"[{symbol}] *** BREAK-EVEN SHIELD ACTIVATED at +{gross_rec:.2f} pts! "
+                                f"SL locked at {new_sl:.2f} (entry: {entry_p:.2f}). Trade is now 100% RISK-FREE ($0.00 loss risk)."
+                            )
+
+                        # 1. Evaluate Cold-Runway 2-Candle exit, profit target, or SL hit
+                        should_strat_exit, strat_reason = self.boom_crash_strategy.should_exit(
+                            symbol=symbol,
+                            position_side=position_side,
+                            entry_price=entry_p,
+                            current_price=current_price,
+                            stop_loss=sl_price,
+                            take_profit=tp_price,
+                            held_candles=held_c,
+                            elapsed_secs=elapsed_secs,
+                            is_be_locked=position_info.get('be_set', False)
+                        )
+                        if should_strat_exit:
                             should_close = True
-                            exit_reason = f"STOP-LOSS HIT @ {current_price:.4f} (SL: {sl_price:.4f})"
-                        elif tp_price and current_price <= tp_price:
+                            exit_reason = strat_reason
+                        sym_up_chk = symbol.upper()
+                        min_rec = float(self.config.get('risk', {}).get(
+                            'boom_min_recovery_points' if 'BOOM' in sym_up_chk else 'crash_min_recovery_points',
+                            self.config.get('risk', {}).get('min_recovery_points', 2.2)
+                        ))
+                        max_hold_c_cfg = int(self.config.get('risk', {}).get(
+                            'boom_max_hold_candles' if 'BOOM' in sym_up_chk else 'crash_max_hold_candles',
+                            self.config.get('risk', {}).get('max_hold_candles_synthetics', 3)
+                        ))
+                        max_hold_secs = float(max_hold_c_cfg) * 60
+                        
+                        # Spread buffer check: account for broker spread
+                        spread_buffer = 0.0
+                        try:
+                            import MetaTrader5 as mt5
+                            mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                            t = mt5.symbol_info_tick(mapped_sym)
+                            if t and t.ask > t.bid:
+                                spread_buffer = t.ask - t.bid
+                        except Exception:
+                            spread_buffer = 1.5
+
+                        # Pure net recovery (current_price is already Ask for short / Bid for long, so spread is already accounted for!)
+                        net_rec = (entry_p - current_price) if position_side == 'short' else (current_price - entry_p)
+                        rec_pts = net_rec
+                        
+                        if rec_pts >= min_rec:
                             should_close = True
-                            exit_reason = f"TAKE-PROFIT HIT @ {current_price:.4f} (TP: {tp_price:.4f})"
-                    
-                    # Also check trailing stop
-                    if not should_close:
-                        trailing_result = self.risk_manager.update_trailing_stop(symbol, current_price)
-                        if trailing_result['triggered']:
+                            exit_reason = f"SNIPE TARGET REACHED: Net +{rec_pts:.2f} pts >= {min_rec:.1f} pts (Spread already covered: {spread_buffer:.2f})"
+                        elif elapsed_secs >= max_hold_secs:
                             should_close = True
-                            exit_reason = f"TRAILING STOP HIT @ {current_price:.4f} (Stop: {trailing_result['stop_level']:.4f})"
+                            exit_reason = f"TIMED EXIT: Held for {int(elapsed_secs)}s ({int(max_hold_secs/60)} candles). Net: {rec_pts:+.2f} pts. Cutting to avoid next spike."
+                        elif sl_price and ((position_side == 'short' and current_price >= sl_price) or (position_side == 'long' and current_price <= sl_price)):
+                            should_close = True
+                            exit_reason = f"CATASTROPHIC STOP-LOSS HIT @ {current_price:.2f}"
+                    else:
+                        # Non-spike assets (Step Index, Forex, etc.)
+                        if "STEP" in symbol.upper():
+                            # Aggressive 3-Tier Profit-Lock & Dynamic Trailing Engine for Step Index
+                            profit_pts = (current_price - entry_p) if position_side == 'long' else (entry_p - current_price)
+
+                            be_trigger = float(self.config.get('risk', {}).get('step_index_be_trigger_points', 1.2))
+                            be_lock = float(self.config.get('risk', {}).get('step_index_be_lock_points', 0.1))
+                            tier2_trigger = float(self.config.get('risk', {}).get('step_index_tier2_trigger_points', 2.4))
+                            tier2_lock = float(self.config.get('risk', {}).get('step_index_tier2_lock_points', 1.0))
+                            trail_trigger = float(self.config.get('risk', {}).get('step_index_trail_trigger_points', 3.2))
+                            trail_dist = float(self.config.get('risk', {}).get('step_index_trail_dist_points', 1.5))
+                            trail_step = float(self.config.get('risk', {}).get('step_index_trail_step_points', 0.3))
+
+                            current_sl = position_info.get('sl_price')
+
+                            # Tier 1: Instant Risk Eraser (e.g. at +1.8 pts -> move SL to entry + 0.3, 100% risk-free)
+                            is_be_locked = False
+                            if current_sl is not None:
+                                if position_side == 'long' and current_sl >= entry_p:
+                                    is_be_locked = True
+                                elif position_side == 'short' and current_sl <= entry_p:
+                                    is_be_locked = True
+
+                            if profit_pts >= be_trigger and not is_be_locked and not position_info.get('be_set', False):
+                                new_sl = round(entry_p + be_lock, 2) if position_side == 'long' else round(entry_p - be_lock, 2)
+                                if hasattr(self.executor, 'modify_position') and order_id:
+                                    self.executor.modify_position(symbol, order_id, new_sl)
+                                position_info['sl_price'] = new_sl
+                                sl_price = new_sl
+                                position_info['be_set'] = True
+                                self.monitor.logger.info(
+                                    f"[{symbol}] TIER-1 BREAK-EVEN LOCKED at +{profit_pts:.1f} pts! "
+                                    f"SL moved to {new_sl:.2f} (entry: {entry_p:.2f}). Trade is now 100% RISK-FREE."
+                                )
+
+                            # Tier 2: Early Profit Lockdown (e.g. at +3.0 pts -> secure +1.5 pts in guaranteed cash)
+                            is_tier2_locked = False
+                            if current_sl is not None:
+                                if position_side == 'long' and current_sl >= (entry_p + tier2_lock - 0.1):
+                                    is_tier2_locked = True
+                                elif position_side == 'short' and current_sl <= (entry_p - tier2_lock + 0.1):
+                                    is_tier2_locked = True
+
+                            if profit_pts >= tier2_trigger and not is_tier2_locked and not position_info.get('tier2_set', False):
+                                t2_sl = round(entry_p + tier2_lock, 2) if position_side == 'long' else round(entry_p - tier2_lock, 2)
+                                if hasattr(self.executor, 'modify_position') and order_id:
+                                    self.executor.modify_position(symbol, order_id, t2_sl)
+                                position_info['sl_price'] = t2_sl
+                                sl_price = t2_sl
+                                position_info['tier2_set'] = True
+                                self.monitor.logger.info(
+                                    f"[{symbol}] TIER-2 PROFIT LOCKDOWN at +{profit_pts:.1f} pts! "
+                                    f"SL advanced to {t2_sl:.2f} (Secured +{tier2_lock:.1f} pts guaranteed profit)."
+                                )
+
+                            # Tier 3: Aggressive Dynamic Trailing Ratchet (e.g. at >= +4.0 pts -> trail 2.0 pts behind price, 0.3 pt step)
+                            if profit_pts >= trail_trigger:
+                                trail_sl = round(current_price - trail_dist, 2) if position_side == 'long' else round(current_price + trail_dist, 2)
+                                current_sl = position_info.get('sl_price')
+                                should_update = False
+                                if position_side == 'long':
+                                    if current_sl is None or trail_sl >= (current_sl + trail_step):
+                                        should_update = True
+                                else:  # short
+                                    if current_sl is None or trail_sl <= (current_sl - trail_step):
+                                        should_update = True
+
+                                if should_update:
+                                    if hasattr(self.executor, 'modify_position') and order_id:
+                                        self.executor.modify_position(symbol, order_id, trail_sl)
+                                    position_info['sl_price'] = trail_sl
+                                    sl_price = trail_sl
+                                    locked_gain = abs(trail_sl - entry_p)
+                                    self.monitor.logger.info(
+                                        f"[{symbol}] AGGRESSIVE TRAILING SL ADVANCED: Profit +{profit_pts:.1f} pts! "
+                                        f"New SL: {trail_sl:.2f} (Guaranteed +{locked_gain:.1f} pts locked)."
+                                    )
+
+                            # Parabolic SAR Wave Reversal Exit (5-Minute):
+                            # Ride the 5M wave and step out gracefully upon appearance of the first reverse dot on 5M!
+                            psar_exit_enabled = self.config.get('risk', {}).get('step_index_psar_exit_enabled', True)
+                            if psar_exit_enabled and not should_close:
+                                df_step = None
+                                if use_mt5:
+                                    try:
+                                        mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                                        rates = mt5.copy_rates_from_pos(mapped_sym, mt5.TIMEFRAME_M5, 0, 30)
+                                        if rates is not None and len(rates) >= 10:
+                                            df_step = pd.DataFrame(rates)
+                                            df_step.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
+                                    except Exception:
+                                        df_step = None
+
+                                if df_step is None:
+                                    df_step = getattr(self, 'current_df_map', {}).get(symbol)
+
+                                if df_step is not None and len(df_step) >= 10:
+                                    is_rev, dot_cnt, sar_lvl = self.step_index_strategy.check_psar_reversal(df_step, position_side)
+                                    if is_rev:
+                                        should_close = True
+                                        opp_dir = "Bearish" if position_side == 'long' else "Bullish"
+                                        exit_reason = (
+                                            f"PARABOLIC SAR REVERSAL (5M): First {opp_dir} Dot #{dot_cnt} appeared @ {sar_lvl:.1f}! "
+                                            f"Stepping out gracefully to bank +{profit_pts:.2f} pts profit / protect wave."
+                                        )
+
+                        if position_side == 'long':
+                            if sl_price and current_price <= sl_price:
+                                should_close = True
+                                exit_reason = f"STOP-LOSS HIT @ {current_price:.4f} (SL: {sl_price:.4f})"
+                            elif tp_price and current_price >= tp_price:
+                                should_close = True
+                                exit_reason = f"TAKE-PROFIT HIT @ {current_price:.4f} (TP: {tp_price:.4f})"
+                        else:  # short
+                            if sl_price and current_price >= sl_price:
+                                should_close = True
+                                exit_reason = f"STOP-LOSS HIT @ {current_price:.4f} (SL: {sl_price:.4f})"
+                            elif tp_price and current_price <= tp_price:
+                                should_close = True
+                                exit_reason = f"TAKE-PROFIT HIT @ {current_price:.4f} (TP: {tp_price:.4f})"
+                        
+                        # Forex Break-Even Shield (Server-Verified Dynamic +1.0R BE for 4-Engine Portfolio, or fixed pip fallback)
+                        forex_keywords = ['EUR', 'GBP', 'USD', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD']
+                        is_forex = any(curr in symbol.upper() for curr in forex_keywords)
+                        use_be_flag = position_info.get('use_be', True)
+                        if is_forex and use_be_flag and not position_info.get('be_locked', False):
+                            is_jpy = 'JPY' in symbol.upper()
+                            pip_sz = 0.01 if is_jpy else 0.0001
+                            digits = 3 if is_jpy else 5
+                            entry_p = self.entry_prices.get(symbol, position_info.get('entry_price', current_price))
+                            be_trig_p = position_info.get('be_trigger_price')
+                            be_lock_p = position_info.get('be_lock_price')
+                            should_lock_be = False
+                            if be_trig_p is not None and be_lock_p is not None:
+                                should_lock_be = (current_price >= be_trig_p) if position_side == 'long' else (current_price <= be_trig_p)
+                                new_sl = round(float(be_lock_p), digits)
+                            else:
+                                profit_pips = (current_price - entry_p) / pip_sz if position_side == 'long' else (entry_p - current_price) / pip_sz
+                                be_trigger = float(self.config.get('risk', {}).get('forex_be_trigger_pips', 15.0))
+                                be_lock = float(self.config.get('risk', {}).get('forex_be_lock_pips', 2.0))
+                                if profit_pips >= be_trigger:
+                                    should_lock_be = True
+                                    new_sl = round(entry_p + (be_lock * pip_sz), digits) if position_side == 'long' else round(entry_p - (be_lock * pip_sz), digits)
+                            if should_lock_be:
+                                modified_ok = True
+                                if hasattr(self.executor, 'modify_position') and order_id:
+                                    modified_ok = self.executor.modify_position(symbol, order_id, new_sl)
+                                if modified_ok:
+                                    position_info['sl_price'] = new_sl
+                                    position_info['be_locked'] = True
+                                    profit_pips_now = abs(current_price - entry_p) / pip_sz
+                                    self.monitor.logger.info(
+                                        f"[{symbol}] SERVER-VERIFIED FOREX BREAK-EVEN LOCKED at +{profit_pips_now:.1f} pips! "
+                                        f"MT5 SL moved to {new_sl} (entry: {entry_p}). Trade is now 100% RISK-FREE!"
+                                    )
+                                    self.monitor.alerts.send_alert(
+                                        subject=f"BREAK-EVEN LOCKED: {symbol}",
+                                        message=f"{symbol} moved +{profit_pips_now:.1f} pips! MT5 SL moved to {new_sl} (Entry: {entry_p}). Trade is now risk-free.",
+                                        level="INFO",
+                                        tags="shield",
+                                    )
+
+                        # Universal Parabolic SAR Opposite-Dot Momentum Reversal Wave Exit (BTCUSD & Forex):
+                        is_psar_exit = (
+                            ("BTC" in symbol.upper() and bool(self.config.get('risk', {}).get('btcusd_psar_exit_enabled', True))) or
+                            (is_forex and bool(self.config.get('risk', {}).get('forex_psar_exit_enabled', True)))
+                        )
+                        if not should_close and is_psar_exit:
+                            try:
+                                from utils.psar import calculate_psar
+                                df_sym = getattr(self, 'current_df_map', {}).get(symbol)
+                                if df_sym is None or len(df_sym) < 10:
+                                    if use_mt5:
+                                        mapped_sym = self.executor._map_symbol(symbol) if hasattr(self.executor, '_map_symbol') else symbol
+                                        rates = mt5.copy_rates_from_pos(mapped_sym, mt5.TIMEFRAME_M5, 0, 30)
+                                        if rates is not None and len(rates) >= 10:
+                                            df_sym = pd.DataFrame(rates)
+                                            df_sym.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
+
+                                if df_sym is not None and len(df_sym) >= 10:
+                                    sym_psar = calculate_psar(df_sym['High'].values, df_sym['Low'].values, df_sym['Close'].values)
+                                    held_candles = self.position_candle_count.get(symbol, 0)
+                                    # Allow trade to breathe for at least 1 candle before reverse dot can close it
+                                    if held_candles >= 1:
+                                        if position_side == 'long' and sym_psar['bearish']:
+                                            should_close = True
+                                            exit_reason = (
+                                                f"PARABOLIC SAR WAVE EXIT: First Bearish Dot #{sym_psar['dot_count']} appeared @ {sym_psar['sar']:.4f}! "
+                                                f"Closing LONG to bank wave profit/protect capital."
+                                            )
+                                        elif position_side == 'short' and sym_psar['bullish']:
+                                            should_close = True
+                                            exit_reason = (
+                                                f"PARABOLIC SAR WAVE EXIT: First Bullish Dot #{sym_psar['dot_count']} appeared @ {sym_psar['sar']:.4f}! "
+                                                f"Closing SHORT to bank wave profit/protect capital."
+                                            )
+                            except Exception as e:
+                                self.monitor.logger.warning(f"[{symbol}] Error checking PSAR wave exit: {e}")
                     
                     # Execute close if triggered
                     if should_close:
@@ -1623,12 +2805,17 @@ class TradingBot:
                         
                         try:
                             order = None
-                            if hasattr(self.executor, 'close_position') and self.market_type in ['forex', 'synthetics']:
+                            is_paper = isinstance(self.executor, PaperTradingExecutor)
+                            if hasattr(self.executor, 'close_position') and (self.market_type in ['forex', 'synthetics', 'dual'] or is_paper):
+                                if is_paper and hasattr(self.executor, 'set_price'):
+                                    self.executor.set_price(symbol, current_price)
                                 success = self.executor.close_position(symbol, position_info.get('order_id'))
                                 if success:
                                     order = Order(id=str(position_info.get('order_id')), symbol=symbol, side=close_side, quantity=qty, order_type="market", status=OrderStatus.FILLED, filled_price=current_price)
-                            
-                            if not order:
+                                else:
+                                    broker_name = "Paper Trading" if is_paper else "MT5"
+                                    self.monitor.logger.error(f"[{symbol}] Failed to close position #{position_info.get('order_id')} on {broker_name}. NOT submitting reverse order (hedging prevention).")
+                            elif self.market_type not in ['forex', 'synthetics', 'dual']:
                                 order = self.executor.submit_order(symbol, close_side, qty, order_type="market")
                             
                             if order and order.status == OrderStatus.FILLED:
@@ -1639,7 +2826,32 @@ class TradingBot:
                                 else:
                                     pnl = (entry - current_price) * qty
                                 
-                                self.daily_pnl += pnl
+                                if symbol.upper() in BoomCrash900CooldownStrategy.SUPPORTED_SYMBOLS:
+                                    self.bc900_strategy.record_pnl(pnl)
+                                    self.monitor.logger.info(f"[{symbol}] BC900 Isolated Daily PnL: ${self.bc900_strategy.daily_pnl:+.2f}")
+                                elif symbol.upper() in ForexMultiEngineStrategy.SUPPORTED_SYMBOLS:
+                                    self.forex_portfolio.record_pnl(pnl)
+                                    self.monitor.logger.info(
+                                        f"[{symbol}] FXBot Isolated Daily PnL: ${self.forex_portfolio.daily_pnl:+.2f} "
+                                        f"(Daily Loss Limit: -${self.forex_portfolio.daily_loss_limit:.2f})"
+                                    )
+                                    if self.forex_portfolio.should_notify_daily_halt():
+                                        _, halt_msg = self.forex_portfolio.check_daily_halt()
+                                        self.monitor.alerts.send_alert(
+                                            subject="FXBOT DAILY LOSS SHIELD TRIGGERED",
+                                            message=halt_msg,
+                                            level="WARNING",
+                                            tags="shield,warning",
+                                        )
+                                else:
+                                    if pnl < 0 and ("BOOM" in symbol.upper() or "CRASH" in symbol.upper()):
+                                        cd_mins = float(self.config.get('risk', {}).get('post_loss_cooldown_minutes', 10.0))
+                                        self.post_loss_cooldowns[symbol] = datetime.now() + timedelta(minutes=cd_mins)
+                                        self.monitor.logger.warning(
+                                            f"[{symbol}] Loss recorded (${pnl:.2f}). Activating {cd_mins:.0f}-minute post-loss cooldown to avoid double spikes."
+                                        )
+                                    self.daily_pnl += pnl
+                                self._handle_post_trade_protections(symbol, position_side, pnl)
                                 
                                 trade_record = TradeRecord(
                                     timestamp=datetime.now().isoformat(),
@@ -1847,18 +3059,29 @@ class TradingBot:
                 self.check_exits()
                 self.check_binary_outcomes()
                 
-                # 3. Main Analysis (Every 2 minutes or on startup)
-                # We use OS time to align with candles (minute 0, 2, 4...)
+                # 3. Main Analysis (1m for synthetics/M1 BC900; 5m aligned for M5 BC900 + Forex Portfolio)
                 now = datetime.now()
-                is_candle_close = (now.minute % 2 == 0 and now.second < 5)
-                # Startup condition: last_analysis_time == 0
+                bc900_cfg_loop = self.config.get('boom_crash_900', {})
+                bc900_m1_active = bool(bc900_cfg_loop.get('enabled', False)) and str(bc900_cfg_loop.get('timeframe', 'M5')).upper() == 'M1'
+                if self.market_type == 'synthetics' or bc900_m1_active:
+                    # Trigger cleanly right after every M1 candle close (seconds 1..6)
+                    is_candle_close = (1 <= now.second <= 6)
+                    stale_limit = 65
+                    debounce_limit = 45
+                elif self.market_type == 'forex' and (bool(self.config.get('forex_portfolio', {}).get('enabled', False)) or bool(bc900_cfg_loop.get('enabled', False))):
+                    # Align tightly to every 5m close (:00, :05, :10, :15...) so M5 BC900 + M30/H1 Forex trigger at +2s
+                    is_candle_close = (now.minute % 5 == 0 and 2 <= now.second <= 8)
+                    stale_limit = 315
+                    debounce_limit = 60
+                else:
+                    is_candle_close = (now.minute % 2 == 0 and now.second < 5)
+                    stale_limit = 120
+                    debounce_limit = 60
                 is_startup = (last_analysis_time == 0)
-                is_stale = (time.time() - last_analysis_time > 120)
+                is_stale = (time.time() - last_analysis_time > stale_limit)
                 
                 if is_candle_close or is_startup or is_stale:
-                    # Debounce: Ensure we don't run multiple times in the same minute-window
-                    # Exception: Startup runs immediately
-                    if is_startup or (time.time() - last_analysis_time > 60): 
+                    if is_startup or (time.time() - last_analysis_time > debounce_limit): 
                         self.monitor.logger.info(f"Triggering Analysis Cycle at {now.strftime('%H:%M:%S')}")
                         self.run_trading_cycle()
                         last_analysis_time = time.time()

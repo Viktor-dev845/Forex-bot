@@ -74,13 +74,14 @@ class RiskManager:
         return True, "OK"
     
     def _get_confidence_multiplier(self, confidence: float) -> float:
-        """Scale risk based on confidence. Base risk at min_confidence, scales up to 2x."""
-        if confidence <= self.params.min_confidence:
-            return 1.0
-        # Scale from min_confidence to 1.0 linearly, mapping to 1.0x to 2.0x multiplier
-        max_multiplier = 2.0
-        scale = (confidence - self.params.min_confidence) / (1.0 - self.params.min_confidence)
-        return 1.0 + (max_multiplier - 1.0) * scale
+        """Disabled: Always returns 1.0 (fixed position sizing).
+        
+        Confidence-based scaling was doubling position size on high-confidence
+        predictions, but ML confidence on synthetics is unreliable — high
+        confidence doesn't correlate with better outcomes, creating fat-tail risk.
+        Re-enable only after models prove >60% accuracy over 100+ trades.
+        """
+        return 1.0
 
     def calculate_position_size(self, portfolio_value: float, entry_price: float, stop_loss_price: float, position_type: str, confidence: float = 0.5) -> float:
         """
@@ -132,8 +133,15 @@ class RiskManager:
         # We are using MT5, so we MUST return lots.
         lots = risk_amount / stop_loss_value
         
-        # Enforce Synthetic Indices minimum lot sizes to prevent MT5 Invalid Volume (10014)
+        # Enforce Crypto strict micro-lot safety cap (1 lot = 1 BTC = $80,000+ notional!)
         sym_up = symbol.upper()
+        if "BTC" in sym_up or "ETH" in sym_up:
+            crypto_cap = 0.01
+            lots = min(lots, crypto_cap)
+            logger.info(f"Crypto Position Size ({symbol}): Risking ${risk_amount:.2f}, SL: {stop_loss_pips:.1f} pips, Hard-capped Size: {lots:.2f} lots")
+            return round(max(lots, 0.01), 2)
+
+        # Enforce Synthetic Indices minimum lot sizes to prevent MT5 Invalid Volume (10014)
         if "CRASH" in sym_up or "BOOM" in sym_up:
             lots = max(lots, 0.2)
             return round(lots, 2)

@@ -1,0 +1,90 @@
+{
+  "post_trade_cooldowns": {
+    "USDCAD": null,
+    "USDJPY": null,
+    "EURJPY": null,
+    "EURUSD": null,
+    "CADJPY": null,
+    "GBPJPY": null,
+    "EURCHF": null,
+    "Crash 900 Index": null
+  },
+  "post_loss_cooldowns": {
+    "USDCAD": null,
+    "USDJPY": null,
+    "EURJPY": null,
+    "EURUSD": null,
+    "CADJPY": null,
+    "GBPJPY": null,
+    "EURCHF": null,
+    "Crash 900 Index": null
+  },
+  "consecutive_losses": {
+    "USDCAD": {
+      "side": "long",
+      "count": 1
+    },
+    "USDJPY": {
+      "side": null,
+      "count": 0
+    },
+    "EURJPY": {
+      "side": null,
+      "count": 0
+    },
+    "EURUSD": {
+      "side": "long",
+      "count": 1
+    },
+    "CADJPY": {
+      "side": null,
+      "count": 0
+    },
+    "GBPJPY": {
+      "side": null,
+      "count": 0
+    },
+    "EURCHF": {
+      "side": null,
+      "count": 0
+    },
+    "Crash 900 Index": {
+      "side": "long",
+      "count": 1
+    }
+  },
+  "directional_cooldowns": {
+    "USDCAD": {
+      "side": null,
+      "until": null
+    },
+    "USDJPY": {
+      "side": null,
+      "until": null
+    },
+    "EURJPY": {
+      "side": null,
+      "until": null
+    },
+    "EURUSD": {
+      "side": null,
+      "until": null
+    },
+    "CADJPY": {
+      "side": null,
+      "until": null
+    },
+    "GBPJPY": {
+      "side": null,
+      "until": null
+    },
+    "EURCHF": {
+      "side": null,
+      "until": null
+    },
+    "Crash 900 Index": {
+      "side": null,
+      "until": null
+    }
+  }
+}

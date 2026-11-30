@@ -94,6 +94,7 @@ def fetch_data_mt5(tickers, n_candles=1000, timeframe="M5"):
         "M1": mt5.TIMEFRAME_M1,
         "M5": mt5.TIMEFRAME_M5,
         "M15": mt5.TIMEFRAME_M15,
+        "M30": mt5.TIMEFRAME_M30,
         "H1": mt5.TIMEFRAME_H1,
         "H4": mt5.TIMEFRAME_H4,
         "D1": mt5.TIMEFRAME_D1
@@ -113,6 +114,9 @@ def fetch_data_mt5(tickers, n_candles=1000, timeframe="M5"):
         if not mt5.symbol_select(mt5_symbol, True):
              print(f"Failed to select {mt5_symbol} in MT5")
              continue
+
+        # Force MT5 trade server tick update
+        mt5.symbol_info_tick(mt5_symbol)
 
         rates = mt5.copy_rates_from_pos(mt5_symbol, mt5_tf, 0, n_candles)
         
