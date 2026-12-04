@@ -70,6 +70,28 @@ MT5_SYMBOL_MAP = {
     "BOOM900": "Boom 900 Index",
     "CRASH900": "Crash 900 Index",
 }
+# Real Deriv MT5 spike point percentiles: (medium_min, big_min, huge_min, monster_top5pct_min)
+SPIKE_SIZE_TIERS = {
+    "CRASH900": (16.6, 26.0, 36.0, 42.0),
+    "BOOM900": (9.0, 14.0, 19.0, 23.0),
+    "CRASH1000": (5.6, 9.0, 12.0, 14.0),
+    "BOOM1000": (14.5, 23.0, 32.0, 37.0),
+}
+
+
+def classify_spike_tier(sym: str, spike_pts: float) -> Tuple[str, bool]:
+    """Classify spike size into SMALL/MEDIUM/BIG/HUGE/MONSTER; returns (label, is_monster)."""
+    med, big, huge, monster = SPIKE_SIZE_TIERS.get(sym.upper(), (10.0, 18.0, 28.0, 35.0))
+    pts = abs(float(spike_pts))
+    if pts >= monster:
+        return "MONSTER", True
+    if pts >= huge:
+        return "HUGE", False
+    if pts >= big:
+        return "BIG", False
+    if pts >= med:
+        return "MEDIUM", False
+    return "SMALL", False
 
 
 def load_radar_config() -> dict:
@@ -294,7 +316,9 @@ class AlertDispatcher:
             return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         prefix = "[UP]" if is_boom else "[DOWN]"
-        if "ONLINE" in title.upper() or "TEST" in title.upper() or "COOLDOWN" in title.upper():
+        if "MONSTER" in title.upper():
+            prefix = "[MEGA UP]" if is_boom else "[MEGA DOWN]"
+        elif "ONLINE" in title.upper() or "TEST" in title.upper() or "COOLDOWN" in title.upper():
             prefix = "[OK]"
         text = f"<b>{prefix} {_esc(title)}</b>\n{_esc(message)}"
         url = f"https://api.telegram.org/bot{self.telegram_token}/sendMessage"
@@ -513,6 +537,7 @@ class SpikeRadar:
         self.alerts = AlertDispatcher(cfg)
         self.candles: Dict[str, List[dict]] = {sym: [] for sym in self.symbols}
         self.alerted_epochs: Dict[str, int] = {}
+        self.monster_alerted_epochs: Dict[str, int] = {}
         # Pending cooldown watch: symbol -> dict(spike_epoch, spike_extreme, spike_pts)
         self.pending_cooldown: Dict[str, Optional[dict]] = {sym: None for sym in self.symbols}
         self._last_heartbeat = 0.0
@@ -661,12 +686,16 @@ class SpikeRadar:
                     and rsi_val <= self.cfg["crash_rsi_max"]
                 )
 
-        # Deduplicate: max 1 spike alert per M5 candle
+        tier_lbl, is_monster = classify_spike_tier(sym, spike_pts)
+        label = SYMBOL_LABELS[sym]
+        bb_lvl = up_bb if is_boom else lo_bb
+
+        # 1) Primary BB / BB+RSI spike alert (deduplicated: max 1 per M5 candle)
         last_ep = self.alerted_epochs.get(sym)
         if triggered and last_ep != live["epoch"]:
             self.alerted_epochs[sym] = live["epoch"]
-            label = SYMBOL_LABELS[sym]
-            bb_lvl = up_bb if is_boom else lo_bb
+            if is_monster:
+                self.monster_alerted_epochs[sym] = live["epoch"]
             self.pending_cooldown[sym] = {
                 "spike_epoch": live["epoch"],
                 "spike_extreme": live["high"] if is_boom else live["low"],
@@ -675,27 +704,56 @@ class SpikeRadar:
                 "alert_ts": time.time(),
             }
             self.alerts_sent_count += 1
-            self.last_alert_summary = f"{datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} {label} [{tf_lbl}] {'+' if is_boom else '-'}{spike_pts:.1f}pts BB+{bb_pierce:.1f} RSI={rsi_val:.1f}"
+            self.last_alert_summary = f"{datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} {label} [{tf_lbl}] [{tier_lbl}] {'+' if is_boom else '-'}{spike_pts:.1f}pts BB+{bb_pierce:.1f} RSI={rsi_val:.1f}"
             if is_900:
-                title = f"{short_name} [{tf_lbl}] BB CROSS SPIKE!"
+                title = f"{short_name} [{tf_lbl}] [{tier_lbl}] BB CROSS SPIKE!"
                 hint = (
                     "Crossed Upper BB - watch for clean RED cooldown."
                     if is_boom
                     else "Crossed Lower BB - watch for 2 clean GREEN M5 candles."
                 )
             else:
-                title = f"{short_name} [{tf_lbl}] SPIKE ALERT!"
+                title = f"{short_name} [{tf_lbl}] [{tier_lbl}] SPIKE ALERT!"
                 hint = f"Wait for 1m clean {'RED' if is_boom else 'GREEN'} cooldown before acting."
 
             self.alerts.send(
                 title=title,
                 message=(
-                    f"{label} ({tf_lbl}): {'+' if is_boom else '-'}{spike_pts:.1f} pts spike @ {live['close']:.2f}\n"
+                    f"{label} ({tf_lbl}): {'+' if is_boom else '-'}{spike_pts:.1f} pts [{tier_lbl}] spike @ {live['close']:.2f}\n"
                     f"Crossed {'Upper' if is_boom else 'Lower'} BB({self.cfg['bb_period']},{self.cfg['bb_std']:.1f}) @ {bb_lvl:.2f} by +{bb_pierce:.1f} pts | {tf_lbl} RSI({self.cfg['rsi_period']}): {rsi_val:.1f} [OK]\n"
                     f"{hint}"
                 ),
                 priority="high",
                 tags="rotating_light,chart_with_upwards_trend" if is_boom else "rotating_light,chart_with_downwards_trend",
+                is_boom=is_boom,
+            )
+
+        # 2) Dedicated standalone MONSTER SPIKE alert (Top-5% spike even if Inside BB or upgraded mid-bar!)
+        elif is_monster and self.monster_alerted_epochs.get(sym) != live["epoch"]:
+            self.monster_alerted_epochs[sym] = live["epoch"]
+            self.pending_cooldown[sym] = {
+                "spike_epoch": live["epoch"],
+                "spike_extreme": live["high"] if is_boom else live["low"],
+                "spike_price": live["close"],
+                "spike_pts": spike_pts,
+                "alert_ts": time.time(),
+            }
+            bb_pos = (
+                f"Crossed {'Upper' if is_boom else 'Lower'} BB @ {bb_lvl:.2f} (+{bb_pierce:.1f} pts)"
+                if bb_pierce > 0
+                else f"Inside BB ({lo_bb:.2f}..{up_bb:.2f})"
+            )
+            self.alerts_sent_count += 1
+            self.last_alert_summary = f"{datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} {label} [{tf_lbl}] [MONSTER] {'+' if is_boom else '-'}{spike_pts:.1f}pts RSI={rsi_val:.1f}"
+            self.alerts.send(
+                title=f"{short_name} [{tf_lbl}] MONSTER SPIKE!",
+                message=(
+                    f"TOP-5% MONSTER SPIKE on {label} ({tf_lbl}): {'+' if is_boom else '-'}{spike_pts:.1f} pts @ {live['close']:.2f}\n"
+                    f"{bb_pos} | {tf_lbl} RSI({self.cfg['rsi_period']}): {rsi_val:.1f}\n"
+                    f"Watch for clean {'RED' if is_boom else 'GREEN'} cooldown before acting."
+                ),
+                priority="urgent",
+                tags="fire,rotating_light",
                 is_boom=is_boom,
             )
 
