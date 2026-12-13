@@ -1,40 +1,39 @@
 """
-Forex, Gold & US Indices 24/7 ICT PD-Array + CISD Radar (Telegram + Render Cloud)
-==================================================================================
-Watches: EURUSD, GBPUSD, USDJPY, AUDUSD, GBPJPY, EURJPY, USDCHF, GOLD (XAUUSD),
-         NAS100 (OTC_NDX), SP500 (OTC_SPC)
+24/7 Cloud Multi-Market Alert Radar (Telegram + Render Cloud)
+==============================================================
+Watches 46 markets across FX, Crypto, and Global Stock Indices:
+  - Deriv Public WebSocket (31 symbols):
+      FX (24): AUDCAD, AUDCHF, AUDJPY, AUDNZD, AUDUSD, EURAUD, EURCAD, EURCHF,
+               EURGBP, EURJPY, EURNZD, EURUSD, GBPAUD, GBPCAD, GBPCHF, GBPJPY,
+               GBPNZD, GBPUSD, NZDJPY, NZDUSD, USDCAD, USDJPY, USDMXN, USDPLN
+      Crypto (2): BTCUSD, ETHUSD
+      Indices (5): JPN225, NAS100, SP500, UK100, US30
+  - Yahoo Finance Chart Feed (15 symbols):
+      FX (9): CADCHF, CADJPY, CHFJPY, NZDCAD, NZDCHF, USDBRL, USDDKK, USDHKD, USDZAR
+      Crypto (6): BTCEUR, DOGUSD, ETHEUR, LTCUSD, SOLUSD, XRPUSD
 
-Exact Respective Multi-Timeframe ICT Logic:
-  HTF POI Timeframe  ->  LTF CISD Confirmation Timeframe
-    H1               ->    M5
-    H4               ->    M15
-    D1               ->    H1
-    W1               ->    H4
-    MN               ->    D1
+Default Strategy (RADAR_STRATEGY=H1_3BAR_SWEEP_ENGULF):
+  Strict closed H1 candle pattern (4 consecutive closed H1 bars: c1, c2, c3, c4):
+    - BULLISH: c1, c2, c3 are all bearish (close < open), AND c4 is bullish
+               (close > open) that SWEEPS c3's low (c4.low < c3.low) and
+               ENGULFS c3 (c4.open <= c3.open and c4.close > c3.open).
+    - BEARISH: c1, c2, c3 are all bullish (close > open), AND c4 is bearish
+               (close < open) that SWEEPS c3's high (c4.high > c3.high) and
+               ENGULFS c3 (c4.open >= c3.open and c4.close < c3.open).
 
-Rule per (HTF -> LTF) pair:
-  1. HTF Dealing Range splits price into:
-       - PREMIUM (>= 50% equilibrium) -> Bearish PD Arrays only
-       - DISCOUNT (<= 50% equilibrium) -> Bullish PD Arrays only
-  2. Active Unmitigated HTF PD Arrays inside that zone:
-       - Fair Value Gap (FVG)
-       - Order Block (OB)
-       - Old High / Old Low (Swing Liquidity tap or sweep)
-  3. LTF Change in State of Delivery (CISD) on closed confirmation candle:
-       - Bullish CISD (after entering Discount POI): LTF candle closes strictly above
-         the opening price of the first candle in the preceding down-close series.
-       - Bearish CISD (after entering Premium POI): LTF candle closes strictly below
-         the opening price of the first candle in the preceding up-close series.
+Legacy ICT Multi-Timeframe Strategy (optional via RADAR_STRATEGY=ICT_PD_CISD):
+  H1->M5, H4->M15, D1->H1, W1->H4, MN->D1 Premium/Discount + FVG/OB/Old H-L + CISD.
 
 Usage:
-  python forex_ict_radar.py          # Start 24/7 Cloud WebSocket Scanner
+  python forex_ict_radar.py          # Start 24/7 Cloud Scanner
   python forex_ict_radar.py --test   # Send instant Telegram test message
-  python forex_ict_radar.py --smoke  # Fetch live Deriv WS candles & verify 10 symbols
+  python forex_ict_radar.py --smoke  # Fetch live H1 candles across all 46 symbols & exit
 """
 
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -42,7 +41,6 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -53,7 +51,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-log = logging.getLogger("forex_ict_radar")
+log = logging.getLogger("forex_radar")
 
 DERIV_APP_ID = os.environ.get("DERIV_APP_ID", "1089").strip()
 DERIV_WS_URLS = [
@@ -67,75 +65,98 @@ BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-# Mapping from user-friendly ticker aliases to Deriv WS symbol codes
-SYMBOL_ALIASES: Dict[str, str] = {
-    "EURUSD": "frxEURUSD",
-    "FRXEURUSD": "frxEURUSD",
-    "GBPUSD": "frxGBPUSD",
-    "FRXGBPUSD": "frxGBPUSD",
-    "USDJPY": "frxUSDJPY",
-    "FRXUSDJPY": "frxUSDJPY",
-    "AUDUSD": "frxAUDUSD",
-    "FRXAUDUSD": "frxAUDUSD",
-    "GBPJPY": "frxGBPJPY",
-    "FRXGBPJPY": "frxGBPJPY",
-    "EURJPY": "frxEURJPY",
-    "FRXEURJPY": "frxEURJPY",
-    "USDCHF": "frxUSDCHF",
-    "FRXUSDCHF": "frxUSDCHF",
-    "GOLD": "frxXAUUSD",
-    "XAUUSD": "frxXAUUSD",
-    "FRXXAUUSD": "frxXAUUSD",
-    "NAS100": "OTC_NDX",
-    "US100": "OTC_NDX",
-    "USTEC": "OTC_NDX",
-    "OTC_NDX": "OTC_NDX",
-    "SP500": "OTC_SPC",
-    "US500": "OTC_SPC",
-    "SPX500": "OTC_SPC",
-    "OTC_SPC": "OTC_SPC",
+# Canonical 46-symbol watchlist (plus optional XAUUSD/GOLD alias)
+SYMBOL_SPEC: Dict[str, dict] = {
+    # --- 31 Deriv Public WS Native Symbols ---
+    "AUDCAD": {"provider": "deriv", "feed": "frxAUDCAD", "display": "AUD/CAD", "decimals": 5},
+    "AUDCHF": {"provider": "deriv", "feed": "frxAUDCHF", "display": "AUD/CHF", "decimals": 5},
+    "AUDJPY": {"provider": "deriv", "feed": "frxAUDJPY", "display": "AUD/JPY", "decimals": 3},
+    "AUDNZD": {"provider": "deriv", "feed": "frxAUDNZD", "display": "AUD/NZD", "decimals": 5},
+    "AUDUSD": {"provider": "deriv", "feed": "frxAUDUSD", "display": "AUD/USD", "decimals": 5},
+    "EURAUD": {"provider": "deriv", "feed": "frxEURAUD", "display": "EUR/AUD", "decimals": 5},
+    "EURCAD": {"provider": "deriv", "feed": "frxEURCAD", "display": "EUR/CAD", "decimals": 5},
+    "EURCHF": {"provider": "deriv", "feed": "frxEURCHF", "display": "EUR/CHF", "decimals": 5},
+    "EURGBP": {"provider": "deriv", "feed": "frxEURGBP", "display": "EUR/GBP", "decimals": 5},
+    "EURJPY": {"provider": "deriv", "feed": "frxEURJPY", "display": "EUR/JPY", "decimals": 3},
+    "EURNZD": {"provider": "deriv", "feed": "frxEURNZD", "display": "EUR/NZD", "decimals": 5},
+    "EURUSD": {"provider": "deriv", "feed": "frxEURUSD", "display": "EUR/USD", "decimals": 5},
+    "GBPAUD": {"provider": "deriv", "feed": "frxGBPAUD", "display": "GBP/AUD", "decimals": 5},
+    "GBPCAD": {"provider": "deriv", "feed": "frxGBPCAD", "display": "GBP/CAD", "decimals": 5},
+    "GBPCHF": {"provider": "deriv", "feed": "frxGBPCHF", "display": "GBP/CHF", "decimals": 5},
+    "GBPJPY": {"provider": "deriv", "feed": "frxGBPJPY", "display": "GBP/JPY", "decimals": 3},
+    "GBPNZD": {"provider": "deriv", "feed": "frxGBPNZD", "display": "GBP/NZD", "decimals": 5},
+    "GBPUSD": {"provider": "deriv", "feed": "frxGBPUSD", "display": "GBP/USD", "decimals": 5},
+    "NZDJPY": {"provider": "deriv", "feed": "frxNZDJPY", "display": "NZD/JPY", "decimals": 3},
+    "NZDUSD": {"provider": "deriv", "feed": "frxNZDUSD", "display": "NZD/USD", "decimals": 5},
+    "USDCAD": {"provider": "deriv", "feed": "frxUSDCAD", "display": "USD/CAD", "decimals": 5},
+    "USDJPY": {"provider": "deriv", "feed": "frxUSDJPY", "display": "USD/JPY", "decimals": 3},
+    "USDMXN": {"provider": "deriv", "feed": "frxUSDMXN", "display": "USD/MXN", "decimals": 4},
+    "USDPLN": {"provider": "deriv", "feed": "frxUSDPLN", "display": "USD/PLN", "decimals": 4},
+    "BTCUSD": {"provider": "deriv", "feed": "cryBTCUSD", "display": "BTC/USD", "decimals": 2},
+    "ETHUSD": {"provider": "deriv", "feed": "cryETHUSD", "display": "ETH/USD", "decimals": 2},
+    "JPN225": {"provider": "deriv", "feed": "OTC_N225", "display": "JPN225 (Nikkei 225)", "decimals": 2},
+    "NAS100": {"provider": "deriv", "feed": "OTC_NDX", "display": "NAS100 (US Tech 100)", "decimals": 2},
+    "SP500": {"provider": "deriv", "feed": "OTC_SPC", "display": "SP500 (US 500)", "decimals": 2},
+    "UK100": {"provider": "deriv", "feed": "OTC_FTSE", "display": "UK100 (FTSE 100)", "decimals": 2},
+    "US30": {"provider": "deriv", "feed": "OTC_DJI", "display": "US30 (Wall Street 30)", "decimals": 2},
+    # --- 15 Yahoo Finance REST Symbols (not in Deriv public options feed) ---
+    "CADCHF": {"provider": "yahoo", "feed": "CADCHF=X", "display": "CAD/CHF", "decimals": 5},
+    "CADJPY": {"provider": "yahoo", "feed": "CADJPY=X", "display": "CAD/JPY", "decimals": 3},
+    "CHFJPY": {"provider": "yahoo", "feed": "CHFJPY=X", "display": "CHF/JPY", "decimals": 3},
+    "NZDCAD": {"provider": "yahoo", "feed": "NZDCAD=X", "display": "NZD/CAD", "decimals": 5},
+    "NZDCHF": {"provider": "yahoo", "feed": "NZDCHF=X", "display": "NZD/CHF", "decimals": 5},
+    "USDBRL": {"provider": "yahoo", "feed": "USDBRL=X", "display": "USD/BRL", "decimals": 4},
+    "USDDKK": {"provider": "yahoo", "feed": "USDDKK=X", "display": "USD/DKK", "decimals": 4},
+    "USDHKD": {"provider": "yahoo", "feed": "USDHKD=X", "display": "USD/HKD", "decimals": 4},
+    "USDZAR": {"provider": "yahoo", "feed": "USDZAR=X", "display": "USD/ZAR", "decimals": 4},
+    "BTCEUR": {"provider": "yahoo", "feed": "BTC-EUR", "display": "BTC/EUR", "decimals": 2},
+    "DOGUSD": {"provider": "yahoo", "feed": "DOGE-USD", "display": "DOGE/USD", "decimals": 5},
+    "ETHEUR": {"provider": "yahoo", "feed": "ETH-EUR", "display": "ETH/EUR", "decimals": 2},
+    "LTCUSD": {"provider": "yahoo", "feed": "LTC-USD", "display": "LTC/USD", "decimals": 2},
+    "SOLUSD": {"provider": "yahoo", "feed": "SOL-USD", "display": "SOL/USD", "decimals": 2},
+    "XRPUSD": {"provider": "yahoo", "feed": "XRP-USD", "display": "XRP/USD", "decimals": 4},
+    # Optional extra alias if requested via env
+    "XAUUSD": {"provider": "deriv", "feed": "frxXAUUSD", "display": "GOLD (XAU/USD)", "decimals": 2},
 }
 
 DEFAULT_SYMBOLS: List[str] = [
-    "frxEURUSD",
-    "frxGBPUSD",
-    "frxUSDJPY",
-    "frxAUDUSD",
-    "frxGBPJPY",
-    "frxEURJPY",
-    "frxUSDCHF",
-    "frxXAUUSD",
-    "OTC_NDX",
-    "OTC_SPC",
+    "AUDCAD", "AUDCHF", "AUDJPY", "AUDNZD", "AUDUSD",
+    "CADCHF", "CADJPY", "CHFJPY",
+    "EURAUD", "EURCAD", "EURCHF", "EURGBP", "EURJPY", "EURNZD", "EURUSD",
+    "GBPAUD", "GBPCAD", "GBPCHF", "GBPJPY", "GBPNZD", "GBPUSD",
+    "NZDCAD", "NZDCHF", "NZDJPY", "NZDUSD",
+    "USDBRL", "USDCAD", "USDDKK", "USDHKD", "USDJPY", "USDMXN", "USDPLN", "USDZAR",
+    "BTCEUR", "BTCUSD", "DOGUSD", "ETHEUR", "ETHUSD", "LTCUSD", "SOLUSD", "XRPUSD",
+    "JPN225", "NAS100", "SP500", "UK100", "US30",
 ]
 
-SYMBOL_DISPLAY: Dict[str, str] = {
-    "frxEURUSD": "EUR/USD",
-    "frxGBPUSD": "GBP/USD",
-    "frxUSDJPY": "USD/JPY",
-    "frxAUDUSD": "AUD/USD",
-    "frxGBPJPY": "GBP/JPY",
-    "frxEURJPY": "EUR/JPY",
-    "frxUSDCHF": "USD/CHF",
-    "frxXAUUSD": "GOLD (XAU/USD)",
-    "OTC_NDX": "NAS100 (US Tech 100)",
-    "OTC_SPC": "SP500 (US 500)",
+# Aliases normalized to canonical symbol key (e.g. FRXEURUSD -> EURUSD, GOLD -> XAUUSD)
+SYMBOL_ALIASES: Dict[str, str] = {sym: sym for sym in SYMBOL_SPEC}
+SYMBOL_ALIASES.update({
+    "GOLD": "XAUUSD",
+    "FRXXAUUSD": "XAUUSD",
+    "DOGEUSD": "DOGUSD",
+    "DOGE": "DOGUSD",
+    "US100": "NAS100",
+    "USTEC": "NAS100",
+    "OTC_NDX": "NAS100",
+    "US500": "SP500",
+    "SPX500": "SP500",
+    "OTC_SPC": "SP500",
+    "OTC_N225": "JPN225",
+    "NI225": "JPN225",
+    "OTC_FTSE": "UK100",
+    "FTSE100": "UK100",
+    "OTC_DJI": "US30",
+    "DJ30": "US30",
+})
+for _sym, _info in SYMBOL_SPEC.items():
+    SYMBOL_ALIASES[_info["feed"].upper()] = _sym
+
+DERIV_FEED_TO_SYM: Dict[str, str] = {
+    info["feed"]: sym for sym, info in SYMBOL_SPEC.items() if info["provider"] == "deriv"
 }
 
-SYMBOL_DECIMALS: Dict[str, int] = {
-    "frxEURUSD": 5,
-    "frxGBPUSD": 5,
-    "frxAUDUSD": 5,
-    "frxUSDCHF": 5,
-    "frxUSDJPY": 3,
-    "frxGBPJPY": 3,
-    "frxEURJPY": 3,
-    "frxXAUUSD": 2,
-    "OTC_NDX": 2,
-    "OTC_SPC": 2,
-}
-
-# Exact respective (HTF POI, LTF CISD Confirmation) pairs
 DEFAULT_TF_PAIRS: List[Tuple[str, str]] = [
     ("H1", "M5"),
     ("H4", "M15"),
@@ -152,6 +173,14 @@ GRANULARITY_MAP: Dict[str, int] = {
     "D1": 86400,
 }
 
+YAHOO_INTERVAL_MAP: Dict[str, Tuple[str, str]] = {
+    "M5": ("5m", "5d"),
+    "M15": ("15m", "14d"),
+    "H1": ("1h", "30d"),
+    "H4": ("1h", "60d"),  # aggregated if ever needed
+    "D1": ("1d", "1y"),
+}
+
 RAW_TIMEFRAMES: Tuple[str, ...] = ("M5", "M15", "H1", "H4", "D1")
 
 
@@ -159,13 +188,13 @@ RAW_TIMEFRAMES: Tuple[str, ...] = ("M5", "M15", "H1", "H4", "D1")
 class PDArray:
     """Represents a single unmitigated HTF Point of Interest (FVG, OB, or Old High/Low)."""
 
-    kind: str       # "FVG", "OB", "OLD_HIGH", "OLD_LOW"
-    side: str       # "BULLISH" (Discount) or "BEARISH" (Premium)
+    kind: str
+    side: str
     low: float
     high: float
     ref_price: float
     created_epoch: int
-    zone_tag: str   # "DISCOUNT" or "PREMIUM"
+    zone_tag: str
 
     @property
     def midpoint(self) -> float:
@@ -174,14 +203,14 @@ class PDArray:
 
 @dataclass
 class ICTSetupSignal:
-    """Validated HTF PD-Array + LTF CISD setup ready for Telegram notification."""
+    """Validated HTF PD-Array + LTF CISD setup ready for notification."""
 
     symbol: str
     htf: str
     ltf: str
-    direction: str          # "BULLISH" or "BEARISH"
-    pd_zone: str            # "DISCOUNT" or "PREMIUM"
-    pd_pct: float           # 0% = range low, 100% = range high
+    direction: str
+    pd_zone: str
+    pd_pct: float
     range_low: float
     range_high: float
     equilibrium: float
@@ -193,8 +222,33 @@ class ICTSetupSignal:
     poi_key: str
 
 
+@dataclass
+class SweepEngulfSignal:
+    """Validated H1 3-bar consecutive trend + liquidity sweep + engulfing candle signal."""
+
+    symbol: str
+    direction: str        # "BULLISH" or "BEARISH"
+    timeframe: str        # "H1"
+    engulf_type: str      # "BODY_ENGULF" | "FULL_RANGE_ENGULF" | "CLOSE_BEYOND_EXTREME"
+    c1: dict
+    c2: dict
+    c3: dict
+    c4: dict
+    swept_level: float    # c3.low for BULLISH, c3.high for BEARISH
+    sweep_extreme: float  # c4.low for BULLISH, c4.high for BEARISH
+    c3_open: float
+    c4_close: float
+    bar_epoch: int
+
+
 def fmt_price(symbol: str, price: float) -> str:
-    dec = SYMBOL_DECIMALS.get(symbol, 5)
+    spec = SYMBOL_SPEC.get(symbol)
+    if spec is not None:
+        dec = spec["decimals"]
+    elif "JPY" in symbol.upper():
+        dec = 3
+    else:
+        dec = 5
     return f"{price:.{dec}f}"
 
 
@@ -203,10 +257,8 @@ def parse_symbols(raw: Optional[str]) -> List[str]:
         return list(DEFAULT_SYMBOLS)
     out: List[str] = []
     for item in raw.split(","):
-        key = item.strip().upper().replace("/", "")
-        mapped = SYMBOL_ALIASES.get(key)
-        if not mapped and item.strip() in SYMBOL_DISPLAY:
-            mapped = item.strip()
+        cleaned = item.strip().upper().replace("/", "")
+        mapped = SYMBOL_ALIASES.get(cleaned) or SYMBOL_ALIASES.get(item.strip().upper())
         if mapped and mapped not in out:
             out.append(mapped)
     return out or list(DEFAULT_SYMBOLS)
@@ -232,7 +284,12 @@ def parse_tf_pairs(raw: Optional[str]) -> List[Tuple[str, str]]:
 
 
 def load_ict_config() -> dict:
-    cfg = {
+    raw_strat = os.environ.get("RADAR_STRATEGY", "H1_3BAR_SWEEP_ENGULF").strip().upper()
+    if raw_strat not in ("H1_3BAR_SWEEP_ENGULF", "ICT_PD_CISD"):
+        raw_strat = "H1_3BAR_SWEEP_ENGULF"
+
+    return {
+        "strategy": raw_strat,
         "symbols": parse_symbols(os.environ.get("ICT_SYMBOLS")),
         "tf_pairs": parse_tf_pairs(os.environ.get("ICT_TF_PAIRS")),
         "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", "").strip().strip('"').strip("'"),
@@ -240,10 +297,10 @@ def load_ict_config() -> dict:
         "ntfy_topic": os.environ.get("NTFY_TOPIC", "").strip(),
         "ntfy_server": os.environ.get("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/"),
         "poi_cooldown_seconds": int(os.environ.get("ICT_POI_COOLDOWN_SEC", "14400")),
-        "history_count": int(os.environ.get("ICT_HISTORY_COUNT", "350")),
+        "history_count": int(os.environ.get("ICT_HISTORY_COUNT", "150")),
         "entry_lookback_ltf": int(os.environ.get("ICT_ENTRY_LOOKBACK_LTF", "8")),
+        "require_full_range_engulf": os.environ.get("REQUIRE_FULL_RANGE_ENGULF", "false").strip().lower() in ("1", "true", "yes"),
     }
-    return cfg
 
 
 def compute_atr(bars: List[dict], period: int = 14) -> float:
@@ -301,12 +358,10 @@ def get_closed_bars(bars: List[dict], timeframe: str, now_utc: Optional[float] =
     now_ts = time.time() if now_utc is None else float(now_utc)
     if timeframe in GRANULARITY_MAP:
         gran = GRANULARITY_MAP[timeframe]
-        # Exclude the currently forming bar whose close time hasn't elapsed yet
-        if bars[-1]["epoch"] + gran > now_ts + 1.0:
-            return bars[:-1]
-        return list(bars)
+        # Exclude any trailing candle whose close boundary has not passed yet
+        out = [b for b in bars if (b["epoch"] + gran) <= (now_ts + 1.0)]
+        return out
 
-    # For W1 / MN derived from D1 bars, check if current UTC week/month has not finished
     now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
     last_dt = datetime.fromtimestamp(bars[-1]["epoch"], tz=timezone.utc)
     if timeframe == "W1":
@@ -320,8 +375,153 @@ def get_closed_bars(bars: List[dict], timeframe: str, now_utc: Optional[float] =
     return list(bars)
 
 
+def sanitize_bars(raw_bars: List[dict]) -> List[dict]:
+    """Keep strictly valid numeric OHLC candles sorted ascending by epoch."""
+    cleaned: List[dict] = []
+    seen_epochs = set()
+    for b in raw_bars:
+        try:
+            ep = int(b["epoch"])
+            o = float(b["open"])
+            h = float(b["high"])
+            l = float(b["low"])
+            c = float(b["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if any(math.isnan(x) or math.isinf(x) for x in (o, h, l, c)):
+            continue
+        if ep in seen_epochs:
+            continue
+        seen_epochs.add(ep)
+        cleaned.append({"epoch": ep, "open": o, "high": h, "low": l, "close": c})
+    cleaned.sort(key=lambda x: x["epoch"])
+    return cleaned
+
+
+def fetch_yahoo_candles(feed_ticker: str, timeframe: str = "H1", session: Optional[requests.Session] = None) -> List[dict]:
+    """Fetch OHLC candles from Yahoo Finance v8 chart JSON endpoint (no extra dependencies)."""
+    interval, rng = YAHOO_INTERVAL_MAP.get(timeframe, ("1h", "30d"))
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{feed_ticker}?interval={interval}&range={rng}"
+    sess = session or requests
+    resp = sess.get(url, headers={"User-Agent": BROWSER_UA}, timeout=12)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Yahoo HTTP {resp.status_code} for {feed_ticker}")
+    payload = resp.json()
+    res_list = payload.get("chart", {}).get("result") or []
+    if not res_list:
+        return []
+    res = res_list[0]
+    ts_list = res.get("timestamp") or []
+    q_list = res.get("indicators", {}).get("quote") or []
+    if not ts_list or not q_list:
+        return []
+    q = q_list[0]
+    opens = q.get("open") or []
+    highs = q.get("high") or []
+    lows = q.get("low") or []
+    closes = q.get("close") or []
+
+    raw = []
+    for ts, o, h, l, c in zip(ts_list, opens, highs, lows, closes):
+        if None in (ts, o, h, l, c):
+            continue
+        raw.append({"epoch": int(ts), "open": o, "high": h, "low": l, "close": c})
+    return sanitize_bars(raw)
+
+
+# ======================================================================
+# Strategy 1 (Default): H1 3 Consecutive Candles + Sweep + Engulfing
+# ======================================================================
+def detect_h1_3bar_sweep_engulf(
+    symbol: str,
+    closed_bars: List[dict],
+    timeframe: str = "H1",
+    require_full_range_engulf: bool = False,
+) -> Optional[SweepEngulfSignal]:
+    """
+    Evaluate ONLY the latest 4 closed candles (c1, c2, c3, c4):
+      - BULLISH: c1, c2, c3 all bearish (close < open), AND c4 bullish (close > open)
+                 sweeping c3.low (c4.low < c3.low) and engulfing c3 (c4.open <= c3.open and c4.close > c3.open).
+      - BEARISH: c1, c2, c3 all bullish (close > open), AND c4 bearish (close < open)
+                 sweeping c3.high (c4.high > c3.high) and engulfing c3 (c4.open >= c3.open and c4.close < c3.open).
+    """
+    if len(closed_bars) < 4:
+        return None
+
+    c1, c2, c3, c4 = closed_bars[-4], closed_bars[-3], closed_bars[-2], closed_bars[-1]
+
+    three_bear = (
+        c1["close"] < c1["open"]
+        and c2["close"] < c2["open"]
+        and c3["close"] < c3["open"]
+    )
+    three_bull = (
+        c1["close"] > c1["open"]
+        and c2["close"] > c2["open"]
+        and c3["close"] > c3["open"]
+    )
+
+    if three_bear and c4["close"] > c4["open"]:
+        swept = c4["low"] < c3["low"]
+        body_engulf = (c4["open"] <= c3["open"]) and (c4["close"] > c3["open"])
+        full_range = body_engulf and (c4["high"] >= c3["high"])
+        if swept and body_engulf and ((not require_full_range_engulf) or full_range):
+            if c4["close"] > c3["high"]:
+                etype = "CLOSE_BEYOND_EXTREME"
+            elif full_range:
+                etype = "FULL_RANGE_ENGULF"
+            else:
+                etype = "BODY_ENGULF"
+            return SweepEngulfSignal(
+                symbol=symbol,
+                direction="BULLISH",
+                timeframe=timeframe,
+                engulf_type=etype,
+                c1=c1,
+                c2=c2,
+                c3=c3,
+                c4=c4,
+                swept_level=c3["low"],
+                sweep_extreme=c4["low"],
+                c3_open=c3["open"],
+                c4_close=c4["close"],
+                bar_epoch=c4["epoch"],
+            )
+
+    if three_bull and c4["close"] < c4["open"]:
+        swept = c4["high"] > c3["high"]
+        body_engulf = (c4["open"] >= c3["open"]) and (c4["close"] < c3["open"])
+        full_range = body_engulf and (c4["low"] <= c3["low"])
+        if swept and body_engulf and ((not require_full_range_engulf) or full_range):
+            if c4["close"] < c3["low"]:
+                etype = "CLOSE_BEYOND_EXTREME"
+            elif full_range:
+                etype = "FULL_RANGE_ENGULF"
+            else:
+                etype = "BODY_ENGULF"
+            return SweepEngulfSignal(
+                symbol=symbol,
+                direction="BEARISH",
+                timeframe=timeframe,
+                engulf_type=etype,
+                c1=c1,
+                c2=c2,
+                c3=c3,
+                c4=c4,
+                swept_level=c3["high"],
+                sweep_extreme=c4["high"],
+                c3_open=c3["open"],
+                c4_close=c4["close"],
+                bar_epoch=c4["epoch"],
+            )
+
+    return None
+
+
+# ======================================================================
+# Strategy 2 (Legacy Optional): ICT PD-Array + CISD
+# ======================================================================
 def find_swings(bars: List[dict], left_right: int) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
-    """Identify fractal swing highs and swing lows as (bar_index, price)."""
     highs: List[Tuple[int, float]] = []
     lows: List[Tuple[int, float]] = []
     n = len(bars)
@@ -334,7 +534,6 @@ def find_swings(bars: List[dict], left_right: int) -> Tuple[List[Tuple[int, floa
         lo = bars[i]["low"]
         is_hi = all(hi >= bars[j]["high"] for j in range(i - lr, i + lr + 1) if j != i)
         is_lo = all(lo <= bars[j]["low"] for j in range(i - lr, i + lr + 1) if j != i)
-        # Break exact flat ties cleanly by requiring strict dominance on the right
         if is_hi and any(hi > bars[j]["high"] for j in range(i + 1, i + lr + 1)):
             highs.append((i, hi))
         if is_lo and any(lo < bars[j]["low"] for j in range(i + 1, i + lr + 1)):
@@ -343,11 +542,6 @@ def find_swings(bars: List[dict], left_right: int) -> Tuple[List[Tuple[int, floa
 
 
 def compute_dealing_range(htf_bars: List[dict], htf: str) -> Optional[Tuple[float, float, float]]:
-    """
-    Compute HTF Dealing Range (range_low, equilibrium, range_high).
-    Uses recent confirmed swings + enclosing extreme so active price sits cleanly
-    within an objective Premium (>= 50%) / Discount (<= 50%) structure.
-    """
     if len(htf_bars) < 6:
         return None
     lookback_map = {"H1": 60, "H4": 50, "D1": 45, "W1": 26, "MN": 12}
@@ -359,7 +553,6 @@ def compute_dealing_range(htf_bars: List[dict], htf: str) -> Optional[Tuple[floa
     if sw_hi and sw_lo:
         recent_hi = max(p for _, p in sw_hi[-2:])
         recent_lo = min(p for _, p in sw_lo[-2:])
-        # If current candle broke beyond recent swing extreme, widen to active leg extreme
         last_close = win[-1]["close"]
         range_high = max(recent_hi, max(b["high"] for b in win[-lr_map.get(htf, 3) - 2:]))
         range_low = min(recent_lo, min(b["low"] for b in win[-lr_map.get(htf, 3) - 2:]))
@@ -384,11 +577,6 @@ def detect_htf_pd_arrays(
     eq: float,
     range_high: float,
 ) -> List[PDArray]:
-    """
-    Extract active, unmitigated HTF PD Arrays positioned in the valid zone:
-      - Premium (>= eq): Bearish FVG, Bearish OB, Old High (BSL)
-      - Discount (<= eq): Bullish FVG, Bullish OB, Old Low (SSL)
-    """
     if len(htf_bars) < 8:
         return []
 
@@ -397,158 +585,60 @@ def detect_htf_pd_arrays(
     lr_map = {"H1": 3, "H4": 3, "D1": 3, "W1": 2, "MN": 1}
     lr = lr_map.get(htf, 3)
 
-    # Search recent relevant HTF candles
     scan_len = min(len(htf_bars), 80 if htf in ("H1", "H4", "D1") else 52)
     bars = htf_bars[-scan_len:]
     n = len(bars)
     pois: List[PDArray] = []
 
-    # 1. Fair Value Gaps (3-candle ICT imbalance)
     for i in range(2, n):
         b0, b2 = bars[i - 2], bars[i]
-        # Bullish FVG -> only valid in Discount
         if b2["low"] - b0["high"] > min_gap:
             z_lo, z_hi = b0["high"], b2["low"]
             mid = 0.5 * (z_lo + z_hi)
-            if mid <= eq:
-                invalidated = any(bars[k]["close"] < z_lo for k in range(i + 1, n))
-                if not invalidated:
-                    pois.append(
-                        PDArray(
-                            kind="FVG",
-                            side="BULLISH",
-                            low=z_lo,
-                            high=z_hi,
-                            ref_price=mid,
-                            created_epoch=b2["epoch"],
-                            zone_tag="DISCOUNT",
-                        )
-                    )
-        # Bearish FVG -> only valid in Premium
+            if mid <= eq and not any(bars[k]["close"] < z_lo for k in range(i + 1, n)):
+                pois.append(PDArray("FVG", "BULLISH", z_lo, z_hi, mid, b2["epoch"], "DISCOUNT"))
         if b0["low"] - b2["high"] > min_gap:
             z_lo, z_hi = b2["high"], b0["low"]
             mid = 0.5 * (z_lo + z_hi)
-            if mid >= eq:
-                invalidated = any(bars[k]["close"] > z_hi for k in range(i + 1, n))
-                if not invalidated:
-                    pois.append(
-                        PDArray(
-                            kind="FVG",
-                            side="BEARISH",
-                            low=z_lo,
-                            high=z_hi,
-                            ref_price=mid,
-                            created_epoch=b2["epoch"],
-                            zone_tag="PREMIUM",
-                        )
-                    )
+            if mid >= eq and not any(bars[k]["close"] > z_hi for k in range(i + 1, n)):
+                pois.append(PDArray("FVG", "BEARISH", z_lo, z_hi, mid, b2["epoch"], "PREMIUM"))
 
-    # 2. Order Blocks (last opposite candle before impulsive displacement / BOS)
     for i in range(2, n - 2):
         ob = bars[i]
         nxt1, nxt2 = bars[i + 1], bars[i + 2]
         prev_hi = max(bars[m]["high"] for m in range(max(0, i - 3), i))
         prev_lo = min(bars[m]["low"] for m in range(max(0, i - 3), i))
 
-        # Bullish OB: bearish candle followed by bullish expansion closing above OB high & breaking short-term high or creating FVG
         if ob["close"] < ob["open"]:
             disp_close = max(nxt1["close"], nxt2["close"])
-            has_fvg = nxt2["low"] > ob["high"]
-            if disp_close > ob["high"] and (disp_close > prev_hi or has_fvg):
+            if disp_close > ob["high"] and (disp_close > prev_hi or nxt2["low"] > ob["high"]):
                 z_lo, z_hi = ob["low"], ob["high"]
-                mid = 0.5 * (z_lo + z_hi)
-                if mid <= eq:
-                    invalidated = any(bars[k]["close"] < z_lo for k in range(i + 2, n))
-                    if not invalidated:
-                        pois.append(
-                            PDArray(
-                                kind="OB",
-                                side="BULLISH",
-                                low=z_lo,
-                                high=z_hi,
-                                ref_price=z_hi,
-                                created_epoch=ob["epoch"],
-                                zone_tag="DISCOUNT",
-                            )
-                        )
+                if 0.5 * (z_lo + z_hi) <= eq and not any(bars[k]["close"] < z_lo for k in range(i + 2, n)):
+                    pois.append(PDArray("OB", "BULLISH", z_lo, z_hi, z_hi, ob["epoch"], "DISCOUNT"))
 
-        # Bearish OB: bullish candle followed by bearish expansion closing below OB low & breaking short-term low or creating FVG
         if ob["close"] > ob["open"]:
             disp_close = min(nxt1["close"], nxt2["close"])
-            has_fvg = nxt2["high"] < ob["low"]
-            if disp_close < ob["low"] and (disp_close < prev_lo or has_fvg):
+            if disp_close < ob["low"] and (disp_close < prev_lo or nxt2["high"] < ob["low"]):
                 z_lo, z_hi = ob["low"], ob["high"]
-                mid = 0.5 * (z_lo + z_hi)
-                if mid >= eq:
-                    invalidated = any(bars[k]["close"] > z_hi for k in range(i + 2, n))
-                    if not invalidated:
-                        pois.append(
-                            PDArray(
-                                kind="OB",
-                                side="BEARISH",
-                                low=z_lo,
-                                high=z_hi,
-                                ref_price=z_lo,
-                                created_epoch=ob["epoch"],
-                                zone_tag="PREMIUM",
-                            )
-                        )
+                if 0.5 * (z_lo + z_hi) >= eq and not any(bars[k]["close"] > z_hi for k in range(i + 2, n)):
+                    pois.append(PDArray("OB", "BEARISH", z_lo, z_hi, z_lo, ob["epoch"], "PREMIUM"))
 
-    # 3. Old High / Old Low (Swing Liquidity inside Premium / Discount)
     sw_hi, sw_lo = find_swings(bars, lr)
     sweep_pad = atr * 0.75 if atr > 0 else (range_high - range_low) * 0.05
     touch_pad = atr * 0.12 if atr > 0 else (range_high - range_low) * 0.01
 
     for idx, level in sw_hi:
-        if level < eq:
-            continue
-        # Still relevant if not left far behind by sustained closes well above sweep_pad
-        deep_break = any(bars[k]["close"] > level + sweep_pad for k in range(idx + 1, n - 1))
-        if not deep_break:
-            pois.append(
-                PDArray(
-                    kind="OLD_HIGH",
-                    side="BEARISH",
-                    low=level - touch_pad,
-                    high=level + sweep_pad,
-                    ref_price=level,
-                    created_epoch=bars[idx]["epoch"],
-                    zone_tag="PREMIUM",
-                )
-            )
+        if level >= eq and not any(bars[k]["close"] > level + sweep_pad for k in range(idx + 1, n - 1)):
+            pois.append(PDArray("OLD_HIGH", "BEARISH", level - touch_pad, level + sweep_pad, level, bars[idx]["epoch"], "PREMIUM"))
 
     for idx, level in sw_lo:
-        if level > eq:
-            continue
-        deep_break = any(bars[k]["close"] < level - sweep_pad for k in range(idx + 1, n - 1))
-        if not deep_break:
-            pois.append(
-                PDArray(
-                    kind="OLD_LOW",
-                    side="BULLISH",
-                    low=level - sweep_pad,
-                    high=level + touch_pad,
-                    ref_price=level,
-                    created_epoch=bars[idx]["epoch"],
-                    zone_tag="DISCOUNT",
-                )
-            )
+        if level <= eq and not any(bars[k]["close"] < level - sweep_pad for k in range(idx + 1, n - 1)):
+            pois.append(PDArray("OLD_LOW", "BULLISH", level - sweep_pad, level + touch_pad, level, bars[idx]["epoch"], "DISCOUNT"))
 
     return pois
 
 
 def detect_cisd_on_last_bar(ltf_bars: List[dict]) -> List[Tuple[str, float, int, int]]:
-    """
-    Check ONLY the latest closed LTF bar for a Change in State of Delivery (CISD).
-
-    Returns list of (direction, cisd_level, series_count, series_start_idx):
-      - BULLISH CISD: latest bar is bullish (close > open) and closes STRICTLY ABOVE
-        the open of the first candle in the immediately preceding bearish (close < open)
-        candle series.
-      - BEARISH CISD: latest bar is bearish (close < open) and closes STRICTLY BELOW
-        the open of the first candle in the immediately preceding bullish (close > open)
-        candle series.
-    """
     if len(ltf_bars) < 4:
         return []
 
@@ -556,10 +646,7 @@ def detect_cisd_on_last_bar(ltf_bars: List[dict]) -> List[Tuple[str, float, int,
     last = ltf_bars[last_idx]
     out: List[Tuple[str, float, int, int]] = []
 
-    # Bearish CISD check
     if last["close"] < last["open"]:
-        # Find contiguous up-close delivery series ending immediately before `last`
-        # (allow at most 1 doji inside the push, or strict consecutive up-closes)
         i = last_idx - 1
         while i >= 0 and ltf_bars[i]["close"] == ltf_bars[i]["open"]:
             i -= 1
@@ -568,13 +655,10 @@ def detect_cisd_on_last_bar(ltf_bars: List[dict]) -> List[Tuple[str, float, int,
             i -= 1
         series_start = i + 1
         if series_start <= series_end:
-            series_len = series_end - series_start + 1
             cisd_level = ltf_bars[series_start]["open"]
-            prev_close_confirmed = last_idx >= 1 and ltf_bars[last_idx - 1]["close"] >= cisd_level
-            if last["close"] < cisd_level and prev_close_confirmed:
-                out.append(("BEARISH", cisd_level, series_len, series_start))
+            if last["close"] < cisd_level and ltf_bars[last_idx - 1]["close"] >= cisd_level:
+                out.append(("BEARISH", cisd_level, series_end - series_start + 1, series_start))
 
-    # Bullish CISD check
     if last["close"] > last["open"]:
         i = last_idx - 1
         while i >= 0 and ltf_bars[i]["close"] == ltf_bars[i]["open"]:
@@ -584,11 +668,9 @@ def detect_cisd_on_last_bar(ltf_bars: List[dict]) -> List[Tuple[str, float, int,
             i -= 1
         series_start = i + 1
         if series_start <= series_end:
-            series_len = series_end - series_start + 1
             cisd_level = ltf_bars[series_start]["open"]
-            prev_close_confirmed = last_idx >= 1 and ltf_bars[last_idx - 1]["close"] <= cisd_level
-            if last["close"] > cisd_level and prev_close_confirmed:
-                out.append(("BULLISH", cisd_level, series_len, series_start))
+            if last["close"] > cisd_level and ltf_bars[last_idx - 1]["close"] <= cisd_level:
+                out.append(("BULLISH", cisd_level, series_end - series_start + 1, series_start))
 
     return out
 
@@ -601,9 +683,6 @@ def evaluate_ict_pair(
     ltf_bars: List[dict],
     entry_lookback_ltf: int = 8,
 ) -> Optional[ICTSetupSignal]:
-    """
-    Evaluate one exact (HTF, LTF) pair for a valid ICT setup on the latest closed LTF bar.
-    """
     if len(htf_bars) < 8 or len(ltf_bars) < 6:
         return None
 
@@ -623,42 +702,30 @@ def evaluate_ict_pair(
     span = range_high - range_low
 
     for direction, cisd_level, series_len, series_start in cisds:
-        # Recent LTF price leg entering/sweeping the POI
         leg_start = min(series_start, max(0, len(ltf_bars) - entry_lookback_ltf))
         leg_bars = ltf_bars[leg_start:]
         leg_low = min(b["low"] for b in leg_bars)
         leg_high = max(b["high"] for b in leg_bars)
 
         if direction == "BULLISH":
-            # Price extreme must have reached HTF Discount zone
             if leg_low > eq:
                 continue
             zone_ref = leg_low
             pd_zone = "DISCOUNT"
-            matching = [
-                p for p in pois
-                if p.side == "BULLISH" and leg_low <= p.high and leg_high >= p.low
-            ]
+            matching = [p for p in pois if p.side == "BULLISH" and leg_low <= p.high and leg_high >= p.low]
         else:
-            # Price extreme must have reached HTF Premium zone
             if leg_high < eq:
                 continue
             zone_ref = leg_high
             pd_zone = "PREMIUM"
-            matching = [
-                p for p in pois
-                if p.side == "BEARISH" and leg_high >= p.low and leg_low <= p.high
-            ]
+            matching = [p for p in pois if p.side == "BEARISH" and leg_high >= p.low and leg_low <= p.high]
 
         if not matching:
             continue
 
-        # Sort matched POIs by recency/significance (OB/FVG/Old High-Low)
         matching.sort(key=lambda p: p.created_epoch, reverse=True)
         pd_pct = max(0.0, min(100.0, ((zone_ref - range_low) / span) * 100.0)) if span > 0 else 50.0
         top_poi = matching[0]
-        poi_key = f"{symbol}|{htf}|{ltf}|{direction}|{top_poi.kind}|{top_poi.created_epoch}"
-
         return ICTSetupSignal(
             symbol=symbol,
             htf=htf,
@@ -674,7 +741,7 @@ def evaluate_ict_pair(
             cisd_close=last_bar["close"],
             cisd_bar_epoch=last_bar["epoch"],
             series_bars=series_len,
-            poi_key=poi_key,
+            poi_key=f"{symbol}|{htf}|{ltf}|{direction}|{top_poi.kind}|{top_poi.created_epoch}",
         )
 
     return None
@@ -737,8 +804,51 @@ class AlertDispatcher:
         except Exception:
             return False
 
+    def dispatch_sweep_engulf(self, sig: SweepEngulfSignal):
+        sym_lbl = SYMBOL_SPEC.get(sig.symbol, {}).get("display", sig.symbol)
+        is_bull = sig.direction == "BULLISH"
+        icon = "🟢" if is_bull else "🔴"
+        action_word = "BUY / BULLISH REVERSAL" if is_bull else "SELL / BEARISH REVERSAL"
+        pattern_txt = (
+            "3 Consecutive Bearish H1 ➜ Bullish Sweep & Engulf"
+            if is_bull
+            else "3 Consecutive Bullish H1 ➜ Bearish Sweep & Engulf"
+        )
+        strength_map = {
+            "CLOSE_BEYOND_EXTREME": "🔥 Strong (Closed beyond C3 extreme)",
+            "FULL_RANGE_ENGULF": "✅ Full Range Engulf (Body + High & Low)",
+            "BODY_ENGULF": "✅ Body Engulf + Liquidity Sweep",
+        }
+        sweep_lbl = "Low Swept (C4 Low < C3 Low)" if is_bull else "High Swept (C4 High > C3 High)"
+        ts_utc = datetime.fromtimestamp(sig.bar_epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        c4_time_open = datetime.fromtimestamp(sig.c4["epoch"], tz=timezone.utc).strftime("%H:%M UTC")
+
+        tg_text = (
+            f"{icon} <b>H1 SWEEP & ENGULF | {sym_lbl}</b>\n"
+            f"<b>Bias:</b> {action_word}\n"
+            f"<b>Pattern:</b> {pattern_txt}\n"
+            f"<b>Quality:</b> {strength_map.get(sig.engulf_type, sig.engulf_type)}\n\n"
+            f"<b>{sweep_lbl}:</b>\n"
+            f"C3 Level: <code>{fmt_price(sig.symbol, sig.swept_level)}</code> ➜ "
+            f"C4 Extreme: <code>{fmt_price(sig.symbol, sig.sweep_extreme)}</code>\n"
+            f"C3 Open: <code>{fmt_price(sig.symbol, sig.c3_open)}</code> ➜ "
+            f"C4 Close: <code>{fmt_price(sig.symbol, sig.c4_close)}</code>\n\n"
+            f"<b>C4 OHLC ({c4_time_open}):</b>\n"
+            f"<code>O:{fmt_price(sig.symbol, sig.c4['open'])}  H:{fmt_price(sig.symbol, sig.c4['high'])}  "
+            f"L:{fmt_price(sig.symbol, sig.c4['low'])}  C:{fmt_price(sig.symbol, sig.c4['close'])}</code>\n"
+            f"Candle Open Time: <code>{ts_utc}</code>"
+        )
+        log.info(
+            f"[SIGNAL H1] {sig.symbol} | {sig.direction} ({sig.engulf_type}) | "
+            f"Swept {fmt_price(sig.symbol, sig.swept_level)} -> {fmt_price(sig.symbol, sig.sweep_extreme)} | "
+            f"Close {fmt_price(sig.symbol, sig.c4_close)}"
+        )
+        self.send_telegram(tg_text)
+        plain = f"{action_word} | H1 3-Bar Sweep & Engulf | Close @ {fmt_price(sig.symbol, sig.c4_close)}"
+        self.send_ntfy(f"{sym_lbl} H1 {sig.direction}", plain)
+
     def dispatch_signal(self, sig: ICTSetupSignal):
-        sym_lbl = SYMBOL_DISPLAY.get(sig.symbol, sig.symbol)
+        sym_lbl = SYMBOL_SPEC.get(sig.symbol, {}).get("display", sig.symbol)
         is_bull = sig.direction == "BULLISH"
         icon = "🟢" if is_bull else "🔴"
         action_word = "BUY / BULLISH" if is_bull else "SELL / BEARISH"
@@ -767,74 +877,96 @@ class AlertDispatcher:
             f"Candle Time: <code>{ts_utc}</code>"
         )
 
-        log.info(f"[SIGNAL] {sig.symbol} | {sig.htf}->{sig.ltf} | {sig.direction} in {sig.pd_zone} ({sig.matched_pois[0].kind}) @ {fmt_price(sig.symbol, sig.cisd_close)}")
+        log.info(f"[SIGNAL] {sig.symbol} | {sig.htf}->{sig.ltf} | {sig.direction} in {sig.pd_zone}")
         self.send_telegram(tg_text)
-        plain = (
-            f"{action_word} | {sig.htf} {sig.pd_zone} ({sig.matched_pois[0].kind}) + {sig.ltf} CISD "
-            f"@ {fmt_price(sig.symbol, sig.cisd_close)} (CISD lvl {fmt_price(sig.symbol, sig.cisd_level)})"
-        )
-        self.send_ntfy(f"{sym_lbl} ICT {sig.direction}", plain)
 
 
 class ForexICTRadar:
-    """24/7 WebSocket Scanner evaluating ICT Multi-Timeframe PD-Array + CISD setups."""
+    """24/7 Hybrid WebSocket + Yahoo Chart Scanner supporting H1 3-Bar Sweep & Engulf + ICT Modes."""
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self.strategy = cfg.get("strategy", "H1_3BAR_SWEEP_ENGULF")
         self.symbols: List[str] = cfg["symbols"]
         self.tf_pairs: List[Tuple[str, str]] = cfg["tf_pairs"]
         self.alerts = AlertDispatcher(cfg)
 
-        # Store raw bars: bars[sym][tf] -> list of bar dicts
+        self.deriv_symbols: List[str] = [
+            s for s in self.symbols if SYMBOL_SPEC.get(s, {}).get("provider") == "deriv"
+        ]
+        self.yahoo_symbols: List[str] = [
+            s for s in self.symbols if SYMBOL_SPEC.get(s, {}).get("provider") == "yahoo"
+        ]
+        self.active_raw_tfs: Tuple[str, ...] = (
+            ("H1",) if self.strategy == "H1_3BAR_SWEEP_ENGULF" else RAW_TIMEFRAMES
+        )
+
         self.bars: Dict[str, Dict[str, List[dict]]] = {
-            sym: {tf: [] for tf in RAW_TIMEFRAMES} for sym in self.symbols
+            sym: {tf: [] for tf in self.active_raw_tfs} for sym in self.symbols
         }
-        # Track last closed epoch evaluated per (sym, ltf) and per POI cooldown
         self.last_eval_epoch: Dict[Tuple[str, str], int] = {}
         self.last_alert_by_poi: Dict[str, float] = {}
         self.last_alert_summary: Optional[str] = None
         self.signals_sent: int = 0
 
-        # Cloud telemetry for /diag
         self.started_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         self.ws_connected = False
         self.current_ws_url: Optional[str] = None
         self.last_error: Optional[str] = None
+        self.last_yahoo_error: Optional[str] = None
         self.last_refresh_utc: Optional[str] = None
         self._startup_ping_sent = False
         self._pending_req_meta: Dict[int, Tuple[str, str]] = {}
         self._req_id_counter = 100
+        self._http_sess = requests.Session()
 
     def _next_req_id(self) -> int:
         self._req_id_counter += 1
         return self._req_id_counter
 
     def get_tf_bars(self, sym: str, tf: str, now_ts: Optional[float] = None) -> List[dict]:
-        if tf in RAW_TIMEFRAMES:
+        if tf in self.bars.get(sym, {}):
             return get_closed_bars(self.bars[sym][tf], tf, now_ts)
-        if tf in ("W1", "MN"):
-            d1 = self.bars[sym]["D1"]
-            agg = aggregate_daily_bars(d1, tf)
+        if tf in ("W1", "MN") and "D1" in self.bars.get(sym, {}):
+            agg = aggregate_daily_bars(self.bars[sym]["D1"], tf)
             return get_closed_bars(agg, tf, now_ts)
         return []
 
-    def evaluate_symbol_ltf(self, sym: str, ltf: str, now_ts: Optional[float] = None) -> List[ICTSetupSignal]:
-        """Run evaluation for all (HTF, ltf) pairs matching the newly closed `ltf`."""
+    def evaluate_symbol_ltf(self, sym: str, ltf: str, now_ts: Optional[float] = None) -> List[object]:
+        """Evaluate newly closed bars for `sym` / `ltf` under the active strategy."""
         now_t = time.time() if now_ts is None else float(now_ts)
-        ltf_closed = self.get_tf_bars(sym, ltf, now_t)
-        if len(ltf_closed) < 6:
+        closed = self.get_tf_bars(sym, ltf, now_t)
+        min_bars = 4 if self.strategy == "H1_3BAR_SWEEP_ENGULF" else 6
+        if len(closed) < min_bars:
             return []
 
-        newest_closed_epoch = ltf_closed[-1]["epoch"]
+        newest_closed_epoch = closed[-1]["epoch"]
         prev_epoch = self.last_eval_epoch.get((sym, ltf))
         if prev_epoch is not None and newest_closed_epoch <= prev_epoch:
             return []
         self.last_eval_epoch[(sym, ltf)] = newest_closed_epoch
 
-        # Avoid alerting on stale weekend/closed market candles during initial boot
+        # Prevent historical boot flood before watermarks are primed
         if prev_epoch is None:
             return []
 
+        if self.strategy == "H1_3BAR_SWEEP_ENGULF":
+            if ltf != "H1":
+                return []
+            sig = detect_h1_3bar_sweep_engulf(
+                symbol=sym,
+                closed_bars=closed,
+                timeframe="H1",
+                require_full_range_engulf=self.cfg.get("require_full_range_engulf", False),
+            )
+            if sig is None:
+                return []
+            self.signals_sent += 1
+            self.last_alert_summary = f"{sig.symbol} H1 {sig.direction} ({sig.engulf_type})"
+            self.alerts.dispatch_sweep_engulf(sig)
+            return [sig]
+
+        # Legacy ICT Multi-Timeframe Strategy
         fired: List[ICTSetupSignal] = []
         cooldown_sec = float(self.cfg["poi_cooldown_seconds"])
         for htf, pair_ltf in self.tf_pairs:
@@ -846,44 +978,68 @@ class ForexICTRadar:
                 htf=htf,
                 ltf=ltf,
                 htf_bars=htf_closed,
-                ltf_bars=ltf_closed,
+                ltf_bars=closed,
                 entry_lookback_ltf=self.cfg["entry_lookback_ltf"],
             )
             if sig is None:
                 continue
-
             last_poi_ts = self.last_alert_by_poi.get(sig.poi_key, 0.0)
             if now_t - last_poi_ts < cooldown_sec:
                 continue
-
             self.last_alert_by_poi[sig.poi_key] = now_t
             self.signals_sent += 1
-            self.last_alert_summary = f"{sig.symbol} {sig.htf}->{sig.ltf} {sig.direction} ({sig.matched_pois[0].kind})"
+            self.last_alert_summary = f"{sig.symbol} {sig.htf}->{sig.ltf} {sig.direction}"
             self.alerts.dispatch_signal(sig)
             fired.append(sig)
         return fired
 
     def prime_eval_watermarks(self, now_ts: Optional[float] = None):
-        """Set initial closed-candle epochs after bootstrap so old historical bars don't spam on startup."""
         now_t = time.time() if now_ts is None else float(now_ts)
+        target_tfs = ("H1",) if self.strategy == "H1_3BAR_SWEEP_ENGULF" else tuple({ltf for _, ltf in self.tf_pairs})
         for sym in self.symbols:
-            for _, ltf in self.tf_pairs:
+            for ltf in target_tfs:
                 closed = self.get_tf_bars(sym, ltf, now_t)
                 if closed:
                     self.last_eval_epoch[(sym, ltf)] = closed[-1]["epoch"]
 
+    def _refresh_yahoo_sync(self, timeframes: Tuple[str, ...], evaluate_new: bool = True):
+        """Synchronously refresh Yahoo Finance feeds (run inside executor so WS loop never blocks)."""
+        for sym in self.yahoo_symbols:
+            ticker = SYMBOL_SPEC[sym]["feed"]
+            for tf in timeframes:
+                try:
+                    bars = fetch_yahoo_candles(ticker, tf, session=self._http_sess)
+                    if bars:
+                        self.bars[sym][tf] = bars
+                        self.last_refresh_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                        if evaluate_new:
+                            self.evaluate_symbol_ltf(sym, tf)
+                except Exception as e:
+                    self.last_yahoo_error = f"{sym}: {e}"
+                    log.warning(f"Yahoo fetch error ({sym} {tf}): {e}")
+                time.sleep(0.15)
+
     def _status_snapshot(self) -> dict:
         loaded = {}
+        ok_syms = 0
         for sym in self.symbols:
-            loaded[sym] = {tf: len(self.bars[sym][tf]) for tf in RAW_TIMEFRAMES}
+            counts = {tf: len(self.bars[sym][tf]) for tf in self.active_raw_tfs}
+            loaded[sym] = counts
+            if all(v > 0 for v in counts.values()):
+                ok_syms += 1
         return {
             "status": "ok",
-            "service": "forex-ict-radar",
+            "service": "forex-multi-market-radar",
+            "strategy": self.strategy,
             "started_at": self.started_at,
             "ws_connected": self.ws_connected,
             "ws_url": self.current_ws_url,
+            "symbols_total": len(self.symbols),
+            "symbols_loaded_ok": ok_syms,
+            "deriv_symbols_count": len(self.deriv_symbols),
+            "yahoo_symbols_count": len(self.yahoo_symbols),
             "symbols": self.symbols,
-            "tf_pairs": [f"{h}->{l}" for h, l in self.tf_pairs],
+            "timeframes": ["H1"] if self.strategy == "H1_3BAR_SWEEP_ENGULF" else [f"{h}->{l}" for h, l in self.tf_pairs],
             "signals_sent": self.signals_sent,
             "last_alert": self.last_alert_summary,
             "last_refresh_utc": self.last_refresh_utc,
@@ -892,14 +1048,16 @@ class ForexICTRadar:
             "last_telegram_status": self.alerts.last_tg_status,
             "last_telegram_error": self.alerts.last_tg_error,
             "last_error": self.last_error,
+            "last_yahoo_error": self.last_yahoo_error,
             "bars_loaded": loaded,
         }
 
     async def _request_history(self, ws, sym: str, tf: str, subscribe: bool = False):
         req_id = self._next_req_id()
+        deriv_sym = SYMBOL_SPEC[sym]["feed"]
         self._pending_req_meta[req_id] = (sym, tf)
         req = {
-            "ticks_history": sym,
+            "ticks_history": deriv_sym,
             "adjust_start_time": 1,
             "count": self.cfg["history_count"],
             "end": "latest",
@@ -911,15 +1069,46 @@ class ForexICTRadar:
             req["subscribe"] = 1
         await ws.send(json.dumps(req))
 
+    def _send_startup_ping_once(self):
+        if self._startup_ping_sent or (not os.environ.get("PORT")):
+            return
+        self._startup_ping_sent = True
+        if self.strategy == "H1_3BAR_SWEEP_ENGULF":
+            self.alerts.send_telegram(
+                "📡 <b>H1 Sweep & Engulf Radar Online</b>\n"
+                f"Markets: <code>{len(self.symbols)}</code> symbols (FX, Crypto &amp; Indices)\n"
+                "Timeframe: <code>H1</code> (on closed candle)\n"
+                "Rule: <b>3 Consecutive Bull/Bear H1 ➜ Sweep High/Low + Engulf</b>"
+            )
+        else:
+            self.alerts.send_telegram(
+                "📡 <b>ICT Forex/Gold/Indices Radar Online</b>\n"
+                f"Markets: <code>{len(self.symbols)}</code> symbols\n"
+                "Rules: <code>H1→M5 | H4→M15 | D1→H1 | W1→H4 | MN→D1</code>"
+            )
+
     async def run(self, smoke_only: bool = False):
+        loop = asyncio.get_running_loop()
+        # Bootstrap Yahoo symbols once at start before/alongside Deriv WS
+        if self.yahoo_symbols:
+            log.info(f"Fetching initial Yahoo Chart candles for {len(self.yahoo_symbols)} symbols...")
+            await loop.run_in_executor(None, self._refresh_yahoo_sync, self.active_raw_tfs, False)
+
+        if not self.deriv_symbols:
+            self.prime_eval_watermarks()
+            if smoke_only:
+                return
+
         backoff = 3
         url_idx = 0
+        sub_tf = "H1" if self.strategy == "H1_3BAR_SWEEP_ENGULF" else "M5"
+
         while True:
             ws_url = DERIV_WS_URLS[url_idx % len(DERIV_WS_URLS)]
             url_idx += 1
             try:
                 self.current_ws_url = ws_url
-                log.info(f"Connecting to Deriv WS ({ws_url})...")
+                log.info(f"Connecting to Deriv WS ({ws_url}) for {len(self.deriv_symbols)} symbols...")
                 async with websockets.connect(
                     ws_url,
                     origin=BROWSER_ORIGIN,
@@ -933,48 +1122,64 @@ class ForexICTRadar:
                     backoff = 3
                     self._pending_req_meta.clear()
 
-                    # Initial history fetch across M5, M15, H1, H4, D1 WITHOUT subscribe
-                    # (Deriv rejects subscribe=1 on weekends/daily market breaks, whereas history always succeeds)
-                    expected_init = len(self.symbols) * len(RAW_TIMEFRAMES)
+                    expected_init = len(self.deriv_symbols) * len(self.active_raw_tfs)
                     got_init = set()
-                    subscribed_m5 = set()
-                    for sym in self.symbols:
-                        for tf in RAW_TIMEFRAMES:
+                    subscribed_live = set()
+                    for sym in self.deriv_symbols:
+                        for tf in self.active_raw_tfs:
                             await self._request_history(ws, sym, tf, subscribe=False)
                             await asyncio.sleep(0.03)
 
                     last_poll_slot: Dict[str, int] = {
                         tf: int(time.time()) // GRANULARITY_MAP[tf]
-                        for tf in RAW_TIMEFRAMES
+                        for tf in self.active_raw_tfs
                     }
+                    # Second follow-up check 45s into the new hour so Yahoo/Deriv settled closes are never missed
+                    recheck_done_slot: Dict[str, int] = dict(last_poll_slot)
                     last_sub_retry_ts = 0.0
 
                     async def _periodic_tasks():
                         nonlocal last_sub_retry_ts
                         while True:
-                            await asyncio.sleep(20)
+                            await asyncio.sleep(15)
                             try:
                                 await ws.send(json.dumps({"ping": 1}))
                                 now_sec = int(time.time())
-                                # Retry M5 live stream subscription every 10 mins for any symbol that was closed earlier
+
                                 if (not smoke_only) and (now_sec - last_sub_retry_ts >= 600):
                                     last_sub_retry_ts = now_sec
-                                    for sym in self.symbols:
-                                        if sym not in subscribed_m5:
-                                            await self._request_history(ws, sym, "M5", subscribe=True)
-                                            await asyncio.sleep(0.05)
+                                    for s in self.deriv_symbols:
+                                        if s not in subscribed_live:
+                                            await self._request_history(ws, s, sub_tf, subscribe=True)
+                                            await asyncio.sleep(0.04)
 
-                                for tf in RAW_TIMEFRAMES:
-                                    # Skip polling M5 if already live-subscribed via ohlc stream
-                                    slot = now_sec // GRANULARITY_MAP[tf]
-                                    # Wait ~4s past bar open before fetching newly closed bars
-                                    if slot > last_poll_slot[tf] and (now_sec % GRANULARITY_MAP[tf]) >= 4:
+                                for tf in self.active_raw_tfs:
+                                    gran = GRANULARITY_MAP[tf]
+                                    slot = now_sec // gran
+                                    elapsed_in_bar = now_sec % gran
+                                    should_poll = (slot > last_poll_slot[tf] and elapsed_in_bar >= 8)
+                                    should_recheck = (
+                                        slot == last_poll_slot[tf]
+                                        and slot > recheck_done_slot[tf]
+                                        and elapsed_in_bar >= 45
+                                    )
+                                    if should_poll:
                                         last_poll_slot[tf] = slot
-                                        for sym in self.symbols:
-                                            if tf == "M5" and sym in subscribed_m5:
-                                                continue
-                                            await self._request_history(ws, sym, tf, subscribe=False)
-                                            await asyncio.sleep(0.03)
+                                    elif should_recheck:
+                                        recheck_done_slot[tf] = slot
+                                    else:
+                                        continue
+
+                                    for s in self.deriv_symbols:
+                                        if tf == sub_tf and (s in subscribed_live) and not should_recheck:
+                                            continue
+                                        await self._request_history(ws, s, tf, subscribe=False)
+                                        await asyncio.sleep(0.03)
+
+                                    if self.yahoo_symbols:
+                                        await loop.run_in_executor(
+                                            None, self._refresh_yahoo_sync, (tf,), True
+                                        )
                             except Exception:
                                 break
 
@@ -1000,8 +1205,9 @@ class ForexICTRadar:
                                 meta = self._pending_req_meta.pop(req_id, None)
                                 echo = data.get("echo_req", {})
                                 if not meta:
-                                    sym_e = echo.get("ticks_history")
+                                    feed_e = echo.get("ticks_history")
                                     gran_e = echo.get("granularity")
+                                    sym_e = DERIV_FEED_TO_SYM.get(str(feed_e))
                                     tf_e = next((k for k, v in GRANULARITY_MAP.items() if v == gran_e), None)
                                     if sym_e and tf_e:
                                         meta = (sym_e, tf_e)
@@ -1009,18 +1215,20 @@ class ForexICTRadar:
                                     continue
 
                                 sym, tf = meta
-                                if tf == "M5" and echo.get("subscribe"):
-                                    subscribed_m5.add(sym)
-                                candles = [
-                                    {
-                                        "epoch": int(c["epoch"]),
-                                        "open": float(c["open"]),
-                                        "high": float(c["high"]),
-                                        "low": float(c["low"]),
-                                        "close": float(c["close"]),
-                                    }
-                                    for c in data.get("candles", [])
-                                ]
+                                if tf == sub_tf and echo.get("subscribe"):
+                                    subscribed_live.add(sym)
+                                candles = sanitize_bars(
+                                    [
+                                        {
+                                            "epoch": c["epoch"],
+                                            "open": c["open"],
+                                            "high": c["high"],
+                                            "low": c["low"],
+                                            "close": c["close"],
+                                        }
+                                        for c in data.get("candles", [])
+                                    ]
+                                )
                                 if sym in self.bars and tf in self.bars[sym] and candles:
                                     self.bars[sym][tf] = candles
                                     self.last_refresh_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1030,31 +1238,24 @@ class ForexICTRadar:
                                             primed = True
                                             self.prime_eval_watermarks()
                                             log.info(
-                                                f"[READY] ICT Radar bootstrapped {len(self.symbols)} symbols x "
-                                                f"{len(self.tf_pairs)} TF pairs (H1->M5, H4->M15, D1->H1, W1->H4, MN->D1)."
+                                                f"[READY] {self.strategy} bootstrapped {len(self.symbols)} symbols "
+                                                f"({len(self.deriv_symbols)} Deriv + {len(self.yahoo_symbols)} Yahoo)."
                                             )
                                             if smoke_only:
                                                 return
-                                            # Attempt live M5 streaming subscriptions now (safe if some markets are on break)
                                             last_sub_retry_ts = time.time()
-                                            for sub_sym in self.symbols:
-                                                await self._request_history(ws, sub_sym, "M5", subscribe=True)
-                                                await asyncio.sleep(0.05)
-                                            if (not self._startup_ping_sent) and os.environ.get("PORT"):
-                                                self._startup_ping_sent = True
-                                                self.alerts.send_telegram(
-                                                    "📡 <b>ICT Forex/Gold/Indices Radar Online</b>\n"
-                                                    f"Markets: <code>{len(self.symbols)}</code> symbols\n"
-                                                    "Rules: <code>H1→M5 | H4→M15 | D1→H1 | W1→H4 | MN→D1</code>\n"
-                                                    "Conditions: Premium/Discount + (FVG / OB / Old H-L) + CISD"
-                                                )
+                                            for sub_sym in self.deriv_symbols:
+                                                await self._request_history(ws, sub_sym, sub_tf, subscribe=True)
+                                                await asyncio.sleep(0.04)
+                                            self._send_startup_ping_once()
                                     else:
                                         self.evaluate_symbol_ltf(sym, tf)
 
                             elif msg_type == "ohlc":
                                 ohlc = data.get("ohlc", {})
-                                sym = ohlc.get("symbol") or ohlc.get("underlying_symbol")
-                                if sym not in self.bars:
+                                feed_code = ohlc.get("symbol") or ohlc.get("underlying_symbol")
+                                sym = DERIV_FEED_TO_SYM.get(str(feed_code))
+                                if not sym or sym not in self.bars:
                                     continue
                                 bar = {
                                     "epoch": int(ohlc["open_time"]),
@@ -1063,22 +1264,22 @@ class ForexICTRadar:
                                     "low": float(ohlc["low"]),
                                     "close": float(ohlc["close"]),
                                 }
-                                m5_list = self.bars[sym]["M5"]
-                                if not m5_list:
-                                    m5_list.append(bar)
-                                elif bar["epoch"] == m5_list[-1]["epoch"]:
-                                    m5_list[-1] = bar
-                                elif bar["epoch"] > m5_list[-1]["epoch"]:
-                                    m5_list.append(bar)
-                                    if len(m5_list) > 500:
-                                        del m5_list[:-500]
+                                tf_list = self.bars[sym][sub_tf]
+                                if not tf_list:
+                                    tf_list.append(bar)
+                                elif bar["epoch"] == tf_list[-1]["epoch"]:
+                                    tf_list[-1] = bar
+                                elif bar["epoch"] > tf_list[-1]["epoch"]:
+                                    tf_list.append(bar)
+                                    if len(tf_list) > 500:
+                                        del tf_list[:-500]
                                     if primed:
-                                        self.evaluate_symbol_ltf(sym, "M5")
+                                        self.evaluate_symbol_ltf(sym, sub_tf)
                     finally:
                         bg_task.cancel()
 
             except KeyboardInterrupt:
-                log.info("ICT Radar stopped by user.")
+                log.info("Radar stopped by user.")
                 return
             except Exception as e:
                 self.ws_connected = False
@@ -1106,7 +1307,7 @@ def start_health_server_if_cloud(radar: ForexICTRadar):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
                 self.end_headers()
-                self.wfile.write(b"OK - ICT Forex Radar alive")
+                self.wfile.write(b"OK - Forex Multi-Market Radar alive")
 
         def log_message(self, fmt, *args):
             return
@@ -1122,9 +1323,9 @@ def main():
     if "--test" in sys.argv:
         dispatcher = AlertDispatcher(cfg)
         ok = dispatcher.send_telegram(
-            "✅ <b>ICT Forex Radar Test</b>\n"
-            "Connected! Watching EURUSD, GBPUSD, USDJPY, AUDUSD, GBPJPY, EURJPY, USDCHF, GOLD, NAS100, SP500.\n"
-            "Timeframes: H1→M5, H4→M15, D1→H1, W1→H4, MN→D1."
+            "✅ <b>H1 Sweep & Engulf Radar Test</b>\n"
+            f"Connected! Watching {len(cfg['symbols'])} markets (FX, Crypto &amp; Indices) on H1.\n"
+            "Rule: 3 consecutive Bull/Bear candles ➜ Sweep High/Low + Engulf."
         )
         print("Telegram test:", "OK" if ok else f"FAILED ({dispatcher.last_tg_error})")
         sys.exit(0 if ok else 1)
@@ -1133,7 +1334,10 @@ def main():
     if "--smoke" in sys.argv:
         asyncio.run(radar.run(smoke_only=True))
         snap = radar._status_snapshot()
-        log.info(f"[SMOKE PASSED] Loaded {len(snap['bars_loaded'])} symbols cleanly.")
+        log.info(
+            f"[SMOKE PASSED] Strategy={snap['strategy']} | "
+            f"Loaded {snap['symbols_loaded_ok']}/{snap['symbols_total']} symbols cleanly."
+        )
         return
 
     start_health_server_if_cloud(radar)
