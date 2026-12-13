@@ -53,11 +53,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("forex_radar")
 
-DERIV_APP_ID = os.environ.get("DERIV_APP_ID", "1089").strip()
 DERIV_WS_URLS = [
     "wss://api.derivws.com/trading/v1/options/ws/public",
-    f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}&l=EN&brand=deriv",
-    f"wss://green.derivws.com/websockets/v3?app_id={DERIV_APP_ID}&l=EN&brand=deriv",
 ]
 BROWSER_ORIGIN = "https://app.deriv.com"
 BROWSER_UA = (
@@ -1102,6 +1099,7 @@ class ForexICTRadar:
         backoff = 3
         url_idx = 0
         sub_tf = "H1" if self.strategy == "H1_3BAR_SWEEP_ENGULF" else "M5"
+        enable_live_sub = (self.strategy != "H1_3BAR_SWEEP_ENGULF")
 
         while True:
             ws_url = DERIV_WS_URLS[url_idx % len(DERIV_WS_URLS)]
@@ -1146,12 +1144,15 @@ class ForexICTRadar:
                                 await ws.send(json.dumps({"ping": 1}))
                                 now_sec = int(time.time())
 
-                                if (not smoke_only) and (now_sec - last_sub_retry_ts >= 600):
+                                if enable_live_sub and (not smoke_only) and (now_sec - last_sub_retry_ts >= 600):
                                     last_sub_retry_ts = now_sec
                                     for s in self.deriv_symbols:
                                         if s not in subscribed_live:
-                                            await self._request_history(ws, s, sub_tf, subscribe=True)
-                                            await asyncio.sleep(0.04)
+                                            # Only subscribe markets active within last 2h (avoids weekend 1008 disconnects)
+                                            bars_s = self.bars[s].get(sub_tf, [])
+                                            if bars_s and (now_sec - bars_s[-1]["epoch"]) <= 7200:
+                                                await self._request_history(ws, s, sub_tf, subscribe=True)
+                                                await asyncio.sleep(0.04)
 
                                 for tf in self.active_raw_tfs:
                                     gran = GRANULARITY_MAP[tf]
@@ -1243,11 +1244,15 @@ class ForexICTRadar:
                                             )
                                             if smoke_only:
                                                 return
-                                            last_sub_retry_ts = time.time()
-                                            for sub_sym in self.deriv_symbols:
-                                                await self._request_history(ws, sub_sym, sub_tf, subscribe=True)
-                                                await asyncio.sleep(0.04)
                                             self._send_startup_ping_once()
+                                            if enable_live_sub:
+                                                now_sec = int(time.time())
+                                                last_sub_retry_ts = now_sec
+                                                for sub_sym in self.deriv_symbols:
+                                                    bars_s = self.bars[sub_sym].get(sub_tf, [])
+                                                    if bars_s and (now_sec - bars_s[-1]["epoch"]) <= 7200:
+                                                        await self._request_history(ws, sub_sym, sub_tf, subscribe=True)
+                                                        await asyncio.sleep(0.04)
                                     else:
                                         self.evaluate_symbol_ltf(sym, tf)
 
